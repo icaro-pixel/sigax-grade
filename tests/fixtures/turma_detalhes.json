@@ -1,0 +1,149 @@
+{
+  "docentes": {
+    "1267753": [{ "idDocente": 1001, "nome": "DOCENTE EXEMPLO ALFA" }],
+    "1267754": [{ "idDocente": 1002, "nome": "DOCENTE EXEMPLO BETA" }],
+    "1267801": [{ "idDocente": 1003, "nome": "DOCENTE EXEMPLO GAMA" }],
+    "1267802": [{ "idDocente": 1004, "nome": "DOCENTE EXEMPLO DELTA" }],
+    "1267901": [{ "idDocente": 1005, "nome": "DOCENTE EXEMPLO EPSILON" }]
+  },
+  "reservas": {
+    "1267753": {
+      "content": [
+        { "idReservaTurma": 797000, "vagasOfer": 40, "vagasOcup": 0, "nomeCurso": "CIÊNCIA DA COMPUTAÇÃO", "codigoCurso": "35A" },
+        { "idReservaTurma": 797001, "vagasOfer": 20, "vagasOcup": 0, "nomeCurso": "ENGENHARIA COMPUTACIONAL", "codigoCurso": "65C" }
+      ],
+      "last": true,
+      "totalPages": 1
+    },
+    "1267754": {
+      "content": [
+        { "idReservaTurma": 797002, "vagasOfer": 40, "vagasOcup": 0, "nomeCurso": "ENGENHARIA COMPUTACIONAL", "codigoCurso": "65C" }
+      ],
+      "last": true,
+      "totalPages": 1
+    },
+    "1267801": {
+      "content": [
+        { "idReservaTurma": 797010, "vagasOfer": 35, "vagasOcup": 0, "nomeCurso": "CIÊNCIA DA COMPUTAÇÃO", "codigoCurso": "35A" }
+      ],
+      "last": true,
+      "totalPages": 1
+    },
+    "1267802": { "content": [], "last": true, "totalPages": 1 },
+    "1267901": {
+      "content": [
+        { "idReservaTurma": 797020, "vagasOfer": 30, "vagasOcup": 0, "nomeCurso": "CIÊNCIA DA COMPUTAÇÃO", "codigoCurso": "35A" }
+      ],
+      "last": true,
+      "totalPages": 1
+    }
+  },
+  "horarios": {
+    "1267753": [
+      {
+        "idHorarioTurma": 785082,
+        "idTurma": 1267753,
+        "dia": "segunda-feira",
+        "horaInicio": "10:00",
+        "horaFim": "12:00",
+        "disciplinaTurma": "DCC008 A",
+        "turma": "A",
+        "codigoDisciplina": "DCC008",
+        "nomeDisciplina": "CÁLCULO NUMÉRICO",
+        "dependencia": "ICE S201",
+        "diaNumerico": 1,
+        "horaInicioAbreviada": "10h",
+        "horaFimAbreviada": "12h",
+        "diaAbreviado": "Segunda"
+      },
+      {
+        "idHorarioTurma": 785083,
+        "idTurma": 1267753,
+        "dia": "quarta-feira",
+        "horaInicio": "10:00",
+        "horaFim": "12:00",
+        "disciplinaTurma": "DCC008 A",
+        "turma": "A",
+        "codigoDisciplina": "DCC008",
+        "nomeDisciplina": "CÁLCULO NUMÉRICO",
+        "dependencia": "ICE S201",
+        "diaNumerico": 3,
+        "horaInicioAbreviada": "10h",
+        "horaFimAbreviada": "12h",
+        "diaAbreviado": "Quarta"
+      }
+    ],
+    "1267754": [
+      {
+        "idHorarioTurma": 785084,
+        "idTurma": 1267754,
+        "dia": "terça-feira",
+        "horaInicio": "14:00",
+        "horaFim": "16:00",
+        "disciplinaTurma": "DCC008 B",
+        "turma": "B",
+        "codigoDisciplina": "DCC008",
+        "nomeDisciplina": "CÁLCULO NUMÉRICO",
+        "dependencia": "ICE S202",
+        "diaNumerico": 2,
+        "horaInicioAbreviada": "14h",
+        "horaFimAbreviada": "16h",
+        "diaAbreviado": "Terça"
+      }
+    ],
+    "1267801": [
+      {
+        "idHorarioTurma": 785090,
+        "idTurma": 1267801,
+        "dia": "segunda-feira",
+        "horaInicio": "08:00",
+        "horaFim": "10:00",
+        "disciplinaTurma": "DCC012 A",
+        "turma": "A",
+        "codigoDisciplina": "DCC012",
+        "nomeDisciplina": "ESTRUTURA DE DADOS II",
+        "dependencia": "ICE S301",
+        "diaNumerico": 1,
+        "horaInicioAbreviada": "08h",
+        "horaFimAbreviada": "10h",
+        "diaAbreviado": "Segunda"
+      }
+    ],
+    "1267802": [
+      {
+        "idHorarioTurma": 785091,
+        "idTurma": 1267802,
+        "dia": "segunda-feira",
+        "horaInicio": "10:00",
+        "horaFim": "12:00",
+        "disciplinaTurma": "DCC012 B",
+        "turma": "B",
+        "codigoDisciplina": "DCC012",
+        "nomeDisciplina": "ESTRUTURA DE DADOS II",
+        "dependencia": "ICE S302",
+        "diaNumerico": 1,
+        "horaInicioAbreviada": "10h",
+        "horaFimAbreviada": "12h",
+        "diaAbreviado": "Segunda"
+      }
+    ],
+    "1267901": [
+      {
+        "idHorarioTurma": 785095,
+        "idTurma": 1267901,
+        "dia": "segunda-feira",
+        "horaInicio": "14:00",
+        "horaFim": "16:00",
+        "disciplinaTurma": "DCC025 A",
+        "turma": "A",
+        "codigoDisciplina": "DCC025",
+        "nomeDisciplina": "ORIENTAÇÃO A OBJETOS",
+        "dependencia": "ICE S303",
+        "diaNumerico": 1,
+        "horaInicioAbreviada": "14h",
+        "horaFimAbreviada": "16h",
+        "diaAbreviado": "Segunda"
+      }
+    ]
+  }
+}

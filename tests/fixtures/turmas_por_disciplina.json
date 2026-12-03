@@ -1,0 +1,63 @@
+{
+  "2532": [
+    {
+      "idTurma": 1267753,
+      "codigoDisciplina": "DCC008",
+      "turma": "A",
+      "vagasOfer": 60,
+      "ano": 2027,
+      "semestre": 1,
+      "situacao": "Aberta",
+      "nome": "DCC008-A",
+      "nomeDisciplina": "CÁLCULO NUMÉRICO"
+    },
+    {
+      "idTurma": 1267754,
+      "codigoDisciplina": "DCC008",
+      "turma": "B",
+      "vagasOfer": 40,
+      "ano": 2027,
+      "semestre": 1,
+      "situacao": "Aberta",
+      "nome": "DCC008-B",
+      "nomeDisciplina": "CÁLCULO NUMÉRICO"
+    }
+  ],
+  "2540": [
+    {
+      "idTurma": 1267801,
+      "codigoDisciplina": "DCC012",
+      "turma": "A",
+      "vagasOfer": 50,
+      "ano": 2027,
+      "semestre": 1,
+      "situacao": "Aberta",
+      "nome": "DCC012-A",
+      "nomeDisciplina": "ESTRUTURA DE DADOS II"
+    },
+    {
+      "idTurma": 1267802,
+      "codigoDisciplina": "DCC012",
+      "turma": "B",
+      "vagasOfer": 50,
+      "ano": 2027,
+      "semestre": 1,
+      "situacao": "Fechada",
+      "nome": "DCC012-B",
+      "nomeDisciplina": "ESTRUTURA DE DADOS II"
+    }
+  ],
+  "2555": [
+    {
+      "idTurma": 1267901,
+      "codigoDisciplina": "DCC025",
+      "turma": "A",
+      "vagasOfer": 45,
+      "ano": 2027,
+      "semestre": 1,
+      "situacao": "Aberta",
+      "nome": "DCC025-A",
+      "nomeDisciplina": "ORIENTAÇÃO A OBJETOS"
+    }
+  ]
+}

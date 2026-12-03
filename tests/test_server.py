@@ -1,0 +1,335 @@
+"""Testes do servidor HTTP local (127.0.0.1) e persistência de escolhidas.json."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.request
+from datetime import date
+from pathlib import Path
+
+from sigax_grade.db import GradeDB
+from sigax_grade.server import StateStore, create_server, generate_ics
+
+FIXTURES = Path(__file__).parent / "fixtures"
+WEB_DIR = Path(__file__).resolve().parents[1] / "web"
+
+
+def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def _seed(db: GradeDB) -> None:
+    deptos = json.loads((FIXTURES / "departamentos.json").read_text(encoding="utf-8"))["content"]
+    discs = json.loads((FIXTURES / "disciplinas_dcc.json").read_text(encoding="utf-8"))
+    turmas_by_disc = json.loads(
+        (FIXTURES / "turmas_por_disciplina.json").read_text(encoding="utf-8")
+    )
+    detalhes = json.loads((FIXTURES / "turma_detalhes.json").read_text(encoding="utf-8"))
+
+    db.upsert_departamentos(deptos)
+    for d in discs:
+        db.upsert_disciplina(10, 2027, 1, d)
+        for t in turmas_by_disc[str(d["idDisciplina"])]:
+            tid = str(t["idTurma"])
+            db.upsert_turma_completa(
+                id_depto=10,
+                id_disciplina=d["idDisciplina"],
+                ano=2027,
+                semestre=1,
+                turma=t,
+                docentes=detalhes["docentes"][tid],
+                reservas=detalhes["reservas"][tid]["content"],
+                horarios=detalhes["horarios"][tid],
+            )
+
+
+def test_server_rotas_catalogo_escolhidas_e_combinacoes(tmp_path: Path) -> None:
+    db_path = tmp_path / "sigax.db"
+    state_path = tmp_path / "escolhidas.json"
+
+    with GradeDB(db_path) as db:
+        _seed(db)
+        server = create_server(
+            db=db, state_path=state_path, web_dir=WEB_DIR, host="127.0.0.1", port=0
+        )
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            # 1. HTML da SPA
+            with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+                assert resp.status == 200
+                html = resp.read().decode("utf-8")
+                assert "sigax-grade" in html
+
+            # 2. Meta + Catálogo
+            status, meta = _http_json(f"{base}/api/meta?ano=2027&semestre=1")
+            assert status == 200
+            assert meta["stats"]["turmas"] == 5
+
+            status, cat = _http_json(f"{base}/api/catalogo?ano=2027&semestre=1&q=DCC008")
+            assert status == 200
+            assert [d["codigo"] for d in cat["disciplinas"]] == ["DCC008"]
+
+            # 3. Persistência em escolhidas.json via PUT /api/escolhidas
+            payload = {
+                "ano": 2027,
+                "semestre": 1,
+                "curso": "35A",
+                "disciplinas": ["DCC008", "DCC012", "DCC025"],
+                "turmas_travadas": {"DCC008": 1267753},
+                "bloqueios": [
+                    {
+                        "dia_numerico": 5,
+                        "hora_inicio": "14:00",
+                        "hora_fim": "18:00",
+                        "label": "Estágio",
+                    }
+                ],
+                "preferencias": {
+                    "apenas_abertas": True,
+                    "exigir_vaga_curso": True,
+                    "ordenacao": "menos_janelas",
+                },
+            }
+            status, saved = _http_json(f"{base}/api/escolhidas", method="PUT", payload=payload)
+            assert status == 200
+            assert state_path.is_file()
+            assert len(saved["disciplinas_detalhes"]) == 3
+
+            # Recarrega via GET e confirma persistência
+            status, loaded = _http_json(f"{base}/api/escolhidas")
+            assert status == 200
+            assert loaded["curso"] == "35A"
+            assert loaded["turmas_travadas"] == {"DCC008": 1267753}
+
+            # 4. Combinações válidas via POST /api/combinacoes
+            status, solved = _http_json(f"{base}/api/combinacoes", method="POST", payload={})
+            assert status == 200
+            assert solved["total_combinacoes"] == 1
+            assert solved["diagnostico"] is None
+            assert [t["codigo_disciplina"] for t in solved["combinacoes"][0]["turmas"]] == [
+                "DCC008",
+                "DCC012",
+                "DCC025",
+            ]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+
+def test_migracao_legado_v1_para_cenarios_sem_perda(tmp_path: Path) -> None:
+    state_path = tmp_path / "escolhidas.json"
+    legacy_v1 = {
+        "ano": 2027,
+        "semestre": 1,
+        "curso": "35A",
+        "disciplinas": ["DCC008", "DCC012"],
+        "turmas_travadas": {"DCC008": 1267753},
+        "bloqueios": [
+            {"dia_numerico": 2, "hora_inicio": "12:00", "hora_fim": "14:00", "label": "Almoço"}
+        ],
+        "preferencias": {
+            "apenas_abertas": True,
+            "exigir_vaga_curso": True,
+            "ordenacao": "menos_dias",
+        },
+    }
+    state_path.write_text(json.dumps(legacy_v1), encoding="utf-8")
+
+    store = StateStore(state_path)
+    migrated = store.load()
+    assert migrated["cenario_ativo"] == "Plano A"
+    assert "Plano A" in migrated["cenarios"]
+    plano_a = migrated["cenarios"]["Plano A"]
+    assert plano_a["ano"] == 2027
+    assert plano_a["semestre"] == 1
+    assert plano_a["curso"] == "35A"
+    assert plano_a["bloqueios"] == legacy_v1["bloqueios"]
+    assert plano_a["preferencias"]["ordenacao"] == "menos_dias"
+    assert plano_a["preferencias"]["modo_opcionais"] == "nenhuma"
+    assert plano_a["disciplinas"] == [
+        {
+            "codigo": "DCC008",
+            "ativa": True,
+            "obrigatoria": True,
+            "turma_id": 1267753,
+            "travada": True,
+        },
+        {
+            "codigo": "DCC012",
+            "ativa": True,
+            "obrigatoria": True,
+            "turma_id": None,
+            "travada": False,
+        },
+    ]
+
+
+def test_cenarios_bloqueios_multidia_opcionais_e_export_ics(tmp_path: Path) -> None:
+    db_path = tmp_path / "sigax.db"
+    state_path = tmp_path / "escolhidas.json"
+
+    with GradeDB(db_path) as db:
+        _seed(db)
+        server = create_server(
+            db=db, state_path=state_path, web_dir=WEB_DIR, host="127.0.0.1", port=0
+        )
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            # Salva 2 cenários: Plano A e Plano B (com bloqueio multi-dia e opcional)
+            v2_payload = {
+                "cenario_ativo": "Plano B",
+                "cenarios": {
+                    "Plano A": {
+                        "ano": 2027,
+                        "semestre": 1,
+                        "curso": "35A",
+                        "disciplinas": [
+                            {
+                                "codigo": "DCC008",
+                                "ativa": True,
+                                "obrigatoria": True,
+                                "turma_id": 1267753,
+                                "travada": True,
+                            }
+                        ],
+                        "bloqueios": [],
+                        "preferencias": {"ordenacao": "menos_janelas"},
+                    },
+                    "Plano B": {
+                        "ano": 2027,
+                        "semestre": 1,
+                        "curso": "35A",
+                        "disciplinas": [
+                            {
+                                "codigo": "DCC008",
+                                "ativa": True,
+                                "obrigatoria": True,
+                                "turma_id": None,
+                                "travada": False,
+                            },
+                            {
+                                "codigo": "DCC012",
+                                "ativa": True,
+                                "obrigatoria": False,
+                                "turma_id": None,
+                                "travada": False,
+                            },
+                            {
+                                "codigo": "DCC025",
+                                "ativa": False,
+                                "obrigatoria": True,
+                                "turma_id": None,
+                                "travada": False,
+                            },
+                        ],
+                        "bloqueios": [
+                            {
+                                "dia_numerico": 1,
+                                "hora_inicio": "12:00",
+                                "hora_fim": "14:00",
+                                "label": "Almoço",
+                            },
+                            {
+                                "dia_numerico": 3,
+                                "hora_inicio": "12:00",
+                                "hora_fim": "14:00",
+                                "label": "Almoço",
+                            },
+                        ],
+                        "preferencias": {
+                            "apenas_abertas": True,
+                            "exigir_vaga_curso": True,
+                            "ordenacao": "mais_vagas_curso",
+                            "modo_opcionais": "maximo",
+                            "qtd_opcionais": 0,
+                        },
+                    },
+                },
+            }
+            status, saved = _http_json(f"{base}/api/escolhidas", method="PUT", payload=v2_payload)
+            assert status == 200
+            assert saved["cenario_ativo"] == "Plano B"
+            assert set(saved["cenarios"].keys()) == {"Plano A", "Plano B"}
+            assert len(saved["bloqueios"]) == 2
+
+            # POST /api/combinacoes no Plano B: ignora DCC025 (ativa=False) e inclui DCC012 (opc)
+            status, solved = _http_json(f"{base}/api/combinacoes", method="POST", payload={})
+            assert status == 200
+            assert solved["total_combinacoes"] >= 1
+            cods_combo = [t["codigo_disciplina"] for t in solved["combinacoes"][0]["turmas"]]
+            assert "DCC008" in cods_combo
+            assert "DCC012" in cods_combo
+            assert "DCC025" not in cods_combo
+            assert solved["combinacoes"][0]["metricas"]["opcionais_incluidas"] == 1
+
+            # POST /api/export.ics gera RFC 5545 válido
+            req = urllib.request.Request(
+                f"{base}/api/export.ics",
+                data=json.dumps(
+                    {"cal_name": "Plano B", "turmas": solved["combinacoes"][0]["turmas"]}
+                ).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+                assert "text/calendar" in resp.headers.get("Content-Type", "")
+                ics_body = resp.read().decode("utf-8")
+                assert "BEGIN:VCALENDAR" in ics_body
+                assert "END:VCALENDAR" in ics_body
+                assert "BEGIN:VEVENT" in ics_body
+                assert "TZID=America/Sao_Paulo" in ics_body
+                assert "RRULE:FREQ=WEEKLY;BYDAY=" in ics_body
+                assert "DCC008-" in ics_body
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+
+def test_generate_ics_campos_rfc5545() -> None:
+    turmas = [
+        {
+            "id_turma": 42,
+            "codigo_disciplina": "DCC008",
+            "nome_disciplina": "Algoritmos",
+            "turma": "A",
+            "docentes": [{"nome": "Prof. Ada Lovelace"}],
+            "horarios": [
+                {
+                    "id_horario": 100,
+                    "dia_numerico": 1,
+                    "hora_inicio": "08:00",
+                    "hora_fim": "10:00",
+                    "dependencia": "ICE 3401",
+                }
+            ],
+        }
+    ]
+    ics = generate_ics(turmas, cal_name="Plano A", reference_date=date(2027, 3, 10))
+    assert "\r\n" in ics
+    assert "BEGIN:VCALENDAR\r\n" in ics
+    assert "SUMMARY:DCC008-A — Algoritmos\r\n" in ics
+    assert "LOCATION:ICE 3401\r\n" in ics
+    assert "DESCRIPTION:Docentes: Prof. Ada Lovelace\r\n" in ics
+    assert "DTSTART;TZID=America/Sao_Paulo:20270308T080000\r\n" in ics
+    assert "DTEND;TZID=America/Sao_Paulo:20270308T100000\r\n" in ics
+    assert "RRULE:FREQ=WEEKLY;BYDAY=MO\r\n" in ics

@@ -1,0 +1,1558 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>sigax-grade — Planejador de Grade UFJF</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-alt: #162033;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dark: #0284c7;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand { font-weight: 700; font-size: 1.15rem; color: var(--accent); }
+    .brand small { color: var(--muted); font-weight: 400; font-size: 0.85rem; margin-left: 8px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    select, input, button {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 0.88rem;
+    }
+    button { cursor: pointer; font-weight: 500; transition: background 0.15s, border-color 0.15s; }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: var(--accent-dark); border-color: var(--accent-dark); color: #fff; }
+    button.primary:hover:not(:disabled) { background: var(--accent); color: #0f172a; }
+    button.danger { border-color: var(--danger); color: #fca5a5; }
+    button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.18); }
+    button.active-lock { background: #78350f; border-color: var(--warn); color: #fde68a; }
+    button.sm { padding: 4px 8px; font-size: 0.78rem; }
+    button.opt-pill { background: #1e1b4b; border-color: #818cf8; color: #c7d2fe; }
+    button.obrig-pill { background: #0c4a6e; border-color: #38bdf8; color: #bae6fd; }
+    button.eye-btn { padding: 3px 6px; font-size: 0.82rem; min-width: 30px; }
+    button.eye-btn.muted-off { opacity: 0.55; border-style: dashed; }
+
+    nav.tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 20px 0;
+      background: var(--panel-alt);
+      border-bottom: 1px solid var(--border);
+    }
+    nav.tabs button {
+      border-radius: 8px 8px 0 0;
+      border-bottom: none;
+      padding: 9px 16px;
+      background: transparent;
+      color: var(--muted);
+    }
+    nav.tabs button.active {
+      background: var(--bg);
+      color: var(--accent);
+      border-color: var(--border);
+      font-weight: 600;
+    }
+    .badge {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      background: var(--border);
+      color: var(--text);
+      margin-left: 6px;
+    }
+    .vaga-ok { color: #86efac; font-weight: 600; }
+    .vaga-full { color: #fca5a5; background: rgba(239, 68, 68, 0.18); padding: 1px 6px; border-radius: 999px; font-weight: 600; }
+
+    main { max-width: 1480px; width: 96vw; margin: 0 auto; padding: 18px 12px 48px; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .filter-bar, .scenario-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--panel);
+      padding: 10px 12px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .filter-bar { justify-content: flex-start; }
+    .scenario-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .metrics-chip {
+      font-size: 0.85rem;
+      color: #e2e8f0;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-weight: 500;
+    }
+    .filter-bar input[type="search"] { flex: 1; min-width: 220px; }
+    label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--muted); cursor: pointer; user-select: none; }
+
+    .catalog-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+    .card.selected { border-color: var(--ok); box-shadow: 0 0 0 1px rgba(34,197,94,0.35); }
+    .card-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+    .card-actions { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; flex-shrink: 0; }
+    .code { font-weight: 700; color: var(--accent); }
+    .muted { color: var(--muted); font-size: 0.83rem; }
+    .turma-mini {
+      font-size: 0.81rem;
+      background: var(--panel-alt);
+      border-radius: 6px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+    }
+
+    .split { display: grid; grid-template-columns: 400px minmax(0, 1fr); gap: 16px; align-items: start; }
+    @media (max-width: 1024px) { .split { grid-template-columns: 1fr; } }
+
+    .side-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    .side-box h3 { margin: 0; font-size: 0.98rem; color: var(--accent); }
+    .chosen-item {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      min-width: 0;
+    }
+    .chosen-item.inactive { opacity: 0.55; border-style: dashed; }
+    .chosen-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      min-width: 0;
+    }
+    .chosen-title {
+      flex: 1;
+      min-width: 0;
+      font-size: 0.86rem;
+      overflow: hidden;
+    }
+    .chosen-title .disc-name {
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--muted);
+      font-size: 0.8rem;
+    }
+    .chosen-head-btns { display: flex; gap: 4px; align-items: center; flex-shrink: 0; }
+    .chosen-item select {
+      min-width: 0;
+      width: 100%;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 0.82rem;
+    }
+    .chosen-meta {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      min-width: 0;
+    }
+    .chosen-meta-text { flex: 1; min-width: 0; word-break: break-word; line-height: 1.35; }
+    .row { display: flex; gap: 6px; align-items: center; justify-content: space-between; min-width: 0; }
+
+    /* Dias multi-seleção para bloqueios */
+    .days-picker { display: flex; flex-wrap: wrap; gap: 4px; }
+    .day-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      font-size: 0.78rem;
+      cursor: pointer;
+      user-select: none;
+    }
+    .day-chip input { margin: 0; padding: 0; }
+    .day-chip:has(input:checked) {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.16);
+      color: #e0f2fe;
+    }
+
+    /* Grade semanal */
+    .grid-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      overflow-x: auto;
+      min-width: 0;
+    }
+    .timetable {
+      display: grid;
+      grid-template-columns: 52px repeat(6, minmax(125px, 1fr));
+      min-width: 802px;
+    }
+    .tt-head {
+      text-align: center;
+      font-weight: 600;
+      font-size: 0.85rem;
+      padding: 6px 4px;
+      border-bottom: 1px solid var(--border);
+      color: var(--accent);
+    }
+    .tt-hours { position: relative; height: 768px; } /* 16h * 48px */
+    .tt-hour-label {
+      position: absolute;
+      left: 0;
+      right: 6px;
+      text-align: right;
+      font-size: 0.74rem;
+      color: var(--muted);
+      transform: translateY(-7px);
+    }
+    .tt-day {
+      position: relative;
+      height: 768px;
+      border-left: 1px solid var(--border);
+      background-image: repeating-linear-gradient(
+        to bottom,
+        transparent 0px,
+        transparent 47px,
+        rgba(51, 65, 85, 0.45) 47px,
+        rgba(51, 65, 85, 0.45) 48px
+      );
+    }
+    .tt-block {
+      position: absolute;
+      border-radius: 6px;
+      padding: 4px 6px;
+      font-size: 0.72rem;
+      line-height: 1.25;
+      overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.22);
+      color: #fff;
+      cursor: pointer;
+      z-index: 2;
+      transition: transform 0.1s, box-shadow 0.15s;
+    }
+    .tt-block:hover { z-index: 6; box-shadow: 0 4px 12px rgba(0,0,0,0.45); }
+    .tt-block .tt-code { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tt-block .tt-name {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      opacity: 0.95;
+    }
+    .tt-block .tt-sub { opacity: 0.88; font-size: 0.68rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tt-block.conflict {
+      border: 2px solid #f87171;
+      box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.6), 0 0 0 1px rgba(239, 68, 68, 0.55);
+      z-index: 3;
+    }
+    .tt-block.bloqueio {
+      left: 2px;
+      right: 2px;
+      background: repeating-linear-gradient(
+        -45deg,
+        rgba(148,163,184,0.20),
+        rgba(148,163,184,0.20) 6px,
+        rgba(30,41,59,0.45) 6px,
+        rgba(30,41,59,0.45) 12px
+      );
+      border: 1px dashed var(--muted);
+      color: #cbd5e1;
+      z-index: 1;
+      cursor: default;
+    }
+
+    .no-schedule-strip {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px dashed var(--border);
+      background: var(--panel-alt);
+      font-size: 0.82rem;
+    }
+    .no-schedule-strip h4 { margin: 0 0 6px; font-size: 0.84rem; color: var(--accent); }
+    .no-schedule-list { display: flex; flex-wrap: wrap; gap: 6px; }
+    .no-schedule-chip {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+    }
+
+    /* Popover de detalhes do bloco */
+    .popover {
+      position: fixed;
+      z-index: 100;
+      max-width: 340px;
+      background: #0b1220;
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      padding: 12px 14px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.6);
+      font-size: 0.84rem;
+      color: var(--text);
+      display: none;
+    }
+    .popover.open { display: block; }
+    .popover-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
+    .popover-close { background: transparent; border: none; color: var(--muted); font-size: 1rem; padding: 0 4px; }
+
+    .alert {
+      padding: 11px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--danger);
+      background: rgba(239, 68, 68, 0.12);
+      color: #fecaca;
+      margin-bottom: 12px;
+      font-size: 0.88rem;
+    }
+    .alert.info {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.1);
+      color: #bae6fd;
+    }
+    .combo-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 760px;
+      overflow-y: auto;
+    }
+    .combo-card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      cursor: pointer;
+    }
+    .combo-card.active { border-color: var(--accent); background: #172554; }
+    .pill {
+      display: inline-block;
+      font-size: 0.74rem;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      margin-right: 4px;
+      margin-top: 4px;
+    }
+    .pill.opc { border-color: #818cf8; color: #c7d2fe; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">sigax-grade <small id="db-stats">Carregando banco...</small></div>
+    <div class="controls">
+      <label class="muted">Período:
+        <select id="periodo-select"></select>
+      </label>
+      <label class="muted">Curso:
+        <select id="curso-select"><option value="">Todos os cursos</option></select>
+      </label>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="active" data-tab="catalogo">1. Catálogo</button>
+    <button data-tab="manual">2. Montador Manual <span class="badge" id="badge-chosen">0</span></button>
+    <button data-tab="combinacoes">3. Combinações Possíveis</button>
+  </nav>
+
+  <main>
+    <!-- ABA 1: CATÁLOGO -->
+    <section id="tab-catalogo" class="tab-panel active">
+      <div class="filter-bar">
+        <select id="depto-select"><option value="">Todos os departamentos</option></select>
+        <input id="search-input" type="search" placeholder="Buscar por código, nome ou docente (ex.: DCC008)..." />
+        <label class="check">
+          <input id="only-course-check" type="checkbox" />
+          Apenas com vaga livre p/ meu curso
+        </label>
+        <label class="check">
+          <input id="hide-ead-check" type="checkbox" />
+          Ocultar EaD (EAD*)
+        </label>
+        <label class="check">
+          <input id="hide-pos-check" type="checkbox" />
+          Ocultar códigos numéricos (Pós)
+        </label>
+        <button id="btn-reload-catalog">Filtrar</button>
+      </div>
+      <div id="catalog-container" class="catalog-grid"></div>
+    </section>
+
+    <!-- ABA 2: MONTADOR MANUAL -->
+    <section id="tab-manual" class="tab-panel">
+      <div class="scenario-bar" id="scenario-bar-manual">
+        <div class="scenario-group">
+          <label class="muted">Cenário:
+            <select class="scenario-select"></select>
+          </label>
+          <button class="sm" data-sc-action="new" title="Criar novo cenário vazio">+ Novo</button>
+          <button class="sm" data-sc-action="dup" title="Duplicar cenário atual">Duplicar</button>
+          <button class="sm" data-sc-action="ren" title="Renomear cenário atual">Renomear</button>
+          <button class="sm danger" data-sc-action="del" title="Excluir cenário atual">Excluir</button>
+        </div>
+        <div class="metrics-chip" id="manual-metrics">0 matérias ativas · 0h/semana · 0 dias no campus</div>
+        <div class="scenario-group">
+          <button class="sm" id="btn-copy-manual">Copiar resumo p/ matrícula</button>
+          <button class="sm primary" id="btn-ics-manual">Exportar .ics</button>
+        </div>
+      </div>
+
+      <div class="split">
+        <div class="side-box">
+          <h3>Disciplinas Escolhidas</h3>
+          <div id="manual-chosen-list"></div>
+
+          <hr style="border:none;border-top:1px solid var(--border);width:100%" />
+          <h3>Bloqueios Pessoais</h3>
+          <div class="days-picker" id="bloq-dias">
+            <label class="day-chip"><input type="checkbox" value="1" checked />Seg</label>
+            <label class="day-chip"><input type="checkbox" value="2" />Ter</label>
+            <label class="day-chip"><input type="checkbox" value="3" />Qua</label>
+            <label class="day-chip"><input type="checkbox" value="4" />Qui</label>
+            <label class="day-chip"><input type="checkbox" value="5" />Sex</label>
+            <label class="day-chip"><input type="checkbox" value="6" />Sáb</label>
+          </div>
+          <div class="row">
+            <input id="bloq-ini" type="time" value="12:00" style="flex:1" />
+            <span class="muted">até</span>
+            <input id="bloq-fim" type="time" value="14:00" style="flex:1" />
+          </div>
+          <div class="row">
+            <input id="bloq-label" type="text" placeholder="Motivo (ex.: Almoço, Estágio)" style="flex:1;min-width:0" />
+            <button id="btn-add-bloqueio" class="primary">Adicionar</button>
+          </div>
+          <div id="bloqueios-list"></div>
+        </div>
+
+        <div style="min-width:0">
+          <div id="manual-conflicts"></div>
+          <div id="manual-grid" class="grid-wrap"></div>
+          <div id="manual-no-schedule"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ABA 3: COMBINAÇÕES POSSÍVEIS -->
+    <section id="tab-combinacoes" class="tab-panel">
+      <div class="scenario-bar" id="scenario-bar-combo">
+        <div class="scenario-group">
+          <label class="muted">Cenário:
+            <select class="scenario-select"></select>
+          </label>
+          <button class="sm" data-sc-action="new" title="Criar novo cenário vazio">+ Novo</button>
+          <button class="sm" data-sc-action="dup" title="Duplicar cenário atual">Duplicar</button>
+          <button class="sm" data-sc-action="ren" title="Renomear cenário atual">Renomear</button>
+          <button class="sm danger" data-sc-action="del" title="Excluir cenário atual">Excluir</button>
+        </div>
+        <div class="metrics-chip" id="combo-metrics">0 matérias ativas · 0h/semana · 0 dias no campus</div>
+        <div class="scenario-group">
+          <button class="sm" id="btn-copy-combo">Copiar resumo p/ matrícula</button>
+          <button class="sm primary" id="btn-ics-combo">Exportar .ics</button>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        <label class="muted">Ordenar por:
+          <select id="sort-select">
+            <option value="menos_janelas">Menos janelas</option>
+            <option value="menos_dias">Menos dias na semana</option>
+            <option value="mais_tarde">Começar mais tarde</option>
+            <option value="mais_cedo">Terminar mais cedo</option>
+            <option value="mais_vagas_curso">Mais vagas p/ meu curso</option>
+          </select>
+        </label>
+        <label class="muted">Opcionais:
+          <select id="modo-opc-select">
+            <option value="nenhuma">Nenhuma</option>
+            <option value="maximo">Máximo possível</option>
+            <option value="exato">Exato N</option>
+          </select>
+        </label>
+        <input id="qtd-opc-input" type="number" min="0" max="20" value="1" style="width:68px;display:none" title="Quantidade exata de opcionais" />
+        <label class="check">
+          <input id="pref-abertas" type="checkbox" checked />
+          Apenas turmas abertas
+        </label>
+        <label class="check">
+          <input id="pref-vaga-curso" type="checkbox" />
+          Exigir vaga livre p/ meu curso
+        </label>
+        <button id="btn-solve" class="primary">Calcular Combinações</button>
+      </div>
+
+      <div id="solve-summary"></div>
+      <div class="split">
+        <div class="side-box">
+          <h3>Resultados Ranqueados <span class="muted" style="font-weight:400">(← / →)</span></h3>
+          <div id="combo-list" class="combo-list"></div>
+        </div>
+        <div style="min-width:0">
+          <div id="combo-grid" class="grid-wrap"></div>
+          <div id="combo-no-schedule"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="block-popover" class="popover" role="dialog"></div>
+
+  <script>
+    const DAYS = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado"];
+    const DAYS_SHORT = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+    const COLORS = [
+      "#2563eb", "#0d9488", "#7c3aed", "#db2777", "#d97706", "#059669", "#4f46e5",
+      "#c026d3", "#0284c7", "#65a30d", "#e11d48", "#ea580c", "#0891b2", "#9333ea"
+    ];
+    const START_MIN = 7 * 60;  // 07:00
+    const END_MIN = 23 * 60;   // 23:00
+    const PX_PER_MIN = 48 / 60;
+
+    let meta = { stats: {}, periodos: [], departamentos: [], cursos: [] };
+    let state = {
+      cenario_ativo: "Plano A",
+      cenarios: {},
+      ano: null,
+      semestre: null,
+      curso: "",
+      disciplinas: [],
+      turmas_travadas: {},
+      bloqueios: [],
+      preferencias: {
+        apenas_abertas: true,
+        exigir_vaga_curso: false,
+        ordenacao: "menos_janelas",
+        modo_opcionais: "nenhuma",
+        qtd_opcionais: 0
+      },
+      disciplinas_detalhes: []
+    };
+    let lastCatalogRaw = [];
+    let lastSolve = null;
+    let activeComboIdx = 0;
+    let activeTab = "catalogo";
+
+    async function api(url, opts = {}) {
+      const resp = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    }
+
+    function toMin(hhmm) {
+      const [h, m] = String(hhmm).split(":").map(Number);
+      return h * 60 + m;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "").replace(/[&<>"']/g, s => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[s]));
+    }
+
+    function getActiveScenario() {
+      if (!state.cenarios || !state.cenarios[state.cenario_ativo]) {
+        state.cenarios = { "Plano A": { ano: state.ano, semestre: state.semestre, curso: state.curso, disciplinas: state.disciplinas || [], bloqueios: state.bloqueios || [], preferencias: state.preferencias } };
+        state.cenario_ativo = "Plano A";
+      }
+      return state.cenarios[state.cenario_ativo];
+    }
+
+    function findDiscItem(codigo) {
+      const up = String(codigo || "").toUpperCase();
+      return (getActiveScenario().disciplinas || []).find(d => d.codigo.toUpperCase() === up);
+    }
+
+    function getTurmaVagasCurso(turma, curso) {
+      if (!curso) return null;
+      const up = curso.toUpperCase();
+      let livres = 0, ofer = 0, found = false;
+      for (const r of (turma.reservas || [])) {
+        if (String(r.codigo_curso || "").toUpperCase() === up) {
+          found = true;
+          const vO = Number(r.vagas_ofer || 0);
+          const vOc = Number(r.vagas_ocup || 0);
+          ofer += vO;
+          livres += Math.max(vO - vOc, 0);
+        }
+      }
+      return found ? { livres, ofer } : { livres: 0, ofer: 0 };
+    }
+
+    function formatVagasBadge(turma, curso) {
+      const v = getTurmaVagasCurso(turma, curso);
+      if (!v) return "";
+      const cls = v.livres > 0 ? "vaga-ok" : "vaga-full";
+      const extra = v.ofer > 0 && v.livres === 0 ? " lotada" : "";
+      return `<span class="${cls}">${v.livres}/${v.ofer} vagas (${escapeHtml(curso)})${extra}</span>`;
+    }
+
+    function shortDocente(docentes) {
+      const list = (docentes || []).map(d => d.nome).filter(Boolean);
+      if (!list.length) return "Sem docente";
+      const parts = list[0].trim().split(/\s+/);
+      const nome = parts.length > 1 ? `${parts[0]} ${parts[parts.length - 1]}` : parts[0];
+      return list.length > 1 ? `${nome} +${list.length - 1}` : nome;
+    }
+
+    function summarizeHorarios(horarios) {
+      if (!horarios || !horarios.length) return "Sem horário fixo";
+      const byTime = new Map();
+      for (const h of horarios) {
+        const key = `${h.hora_inicio.slice(0, 5)}-${h.hora_fim.slice(0, 5)}`;
+        const dayLabel = DAYS_SHORT[(h.dia_numerico || 1) - 1] || h.dia_abreviado || "?";
+        if (!byTime.has(key)) byTime.set(key, []);
+        byTime.get(key).push(dayLabel);
+      }
+      return Array.from(byTime.entries()).map(([time, days]) => `${days.join("/")} ${time}`).join(", ");
+    }
+
+    function computeGridSummary(turmas) {
+      let totalMin = 0;
+      const dias = new Set();
+      for (const t of turmas || []) {
+        for (const h of t.horarios || []) {
+          const s = toMin(h.hora_inicio);
+          const e = toMin(h.hora_fim);
+          if (e > s) {
+            totalMin += (e - s);
+            dias.add(h.dia_numerico);
+          }
+        }
+      }
+      const horas = totalMin % 60 === 0 ? `${totalMin / 60}h` : `${(totalMin / 60).toFixed(1)}h`;
+      const n = (turmas || []).length;
+      return `${n} matéria${n === 1 ? "" : "s"} ativa${n === 1 ? "" : "s"} · ${horas}/semana · ${dias.size} dia${dias.size === 1 ? "" : "s"} no campus`;
+    }
+
+    function buildColorMap(turmas) {
+      const map = new Map();
+      const seen = [];
+      for (const t of turmas || []) {
+        const cod = String(t.codigo_disciplina || "").toUpperCase();
+        if (!map.has(cod)) {
+          map.set(cod, COLORS[seen.length % COLORS.length]);
+          seen.push(cod);
+        }
+      }
+      return map;
+    }
+
+    async function saveState() {
+      const payload = {
+        cenario_ativo: state.cenario_ativo,
+        cenarios: state.cenarios,
+      };
+      state = await api("/api/escolhidas", { method: "PUT", body: JSON.stringify(payload) });
+      syncControlsFromState();
+      renderScenarioBars();
+      renderManual();
+      if (lastCatalogRaw.length) renderCatalog(lastCatalogRaw);
+    }
+
+    function syncControlsFromState() {
+      const cen = getActiveScenario();
+      const ativasCount = (cen.disciplinas || []).filter(d => d.ativa !== false).length;
+      document.getElementById("badge-chosen").textContent = ativasCount;
+
+      const pSel = document.getElementById("periodo-select");
+      if (cen.ano && cen.semestre) pSel.value = `${cen.ano}-${cen.semestre}`;
+      document.getElementById("curso-select").value = cen.curso || "";
+
+      const pref = cen.preferencias || {};
+      document.getElementById("sort-select").value = pref.ordenacao || "menos_janelas";
+      document.getElementById("pref-abertas").checked = pref.apenas_abertas !== false;
+      document.getElementById("pref-vaga-curso").checked = !!pref.exigir_vaga_curso;
+      const modoOpc = pref.modo_opcionais || "nenhuma";
+      document.getElementById("modo-opc-select").value = modoOpc;
+      const qtdInput = document.getElementById("qtd-opc-input");
+      qtdInput.value = pref.qtd_opcionais ?? 1;
+      qtdInput.style.display = modoOpc === "exato" ? "inline-block" : "none";
+
+      // Garante turma_id padrão local para preview no Montador Manual
+      for (const d of state.disciplinas_detalhes || []) {
+        const item = findDiscItem(d.codigo);
+        if (item && item.turma_id == null && d.turmas.length > 0) {
+          item.turma_id = d.turmas[0].id_turma;
+        }
+      }
+    }
+
+    function renderScenarioBars() {
+      const names = Object.keys(state.cenarios || {});
+      document.querySelectorAll(".scenario-select").forEach(sel => {
+        sel.innerHTML = names.map(n => `<option value="${escapeHtml(n)}" ${n === state.cenario_ativo ? "selected" : ""}>${escapeHtml(n)}</option>`).join("");
+      });
+      document.querySelectorAll('[data-sc-action="del"]').forEach(btn => {
+        btn.disabled = names.length <= 1;
+      });
+    }
+
+    async function handleScenarioAction(action) {
+      const names = Object.keys(state.cenarios);
+      if (action === "new") {
+        let idx = names.length + 1;
+        let defName = `Plano ${String.fromCharCode(64 + idx)}`;
+        while (state.cenarios[defName]) { idx++; defName = `Plano ${idx}`; }
+        const name = (prompt("Nome do novo cenário:", defName) || "").trim();
+        if (!name) return;
+        if (state.cenarios[name]) { alert("Já existe um cenário com esse nome."); return; }
+        const curr = getActiveScenario();
+        state.cenarios[name] = {
+          ano: curr.ano,
+          semestre: curr.semestre,
+          curso: curr.curso,
+          disciplinas: [],
+          bloqueios: [],
+          preferencias: { apenas_abertas: true, exigir_vaga_curso: false, ordenacao: "menos_janelas", modo_opcionais: "nenhuma", qtd_opcionais: 0 }
+        };
+        state.cenario_ativo = name;
+        lastSolve = null;
+        await saveState();
+      } else if (action === "dup") {
+        const base = state.cenario_ativo;
+        const name = (prompt("Nome da cópia:", `${base} (cópia)`) || "").trim();
+        if (!name) return;
+        if (state.cenarios[name]) { alert("Já existe um cenário com esse nome."); return; }
+        state.cenarios[name] = JSON.parse(JSON.stringify(getActiveScenario()));
+        state.cenario_ativo = name;
+        lastSolve = null;
+        await saveState();
+      } else if (action === "ren") {
+        const oldName = state.cenario_ativo;
+        const newName = (prompt("Novo nome do cenário:", oldName) || "").trim();
+        if (!newName || newName === oldName) return;
+        if (state.cenarios[newName]) { alert("Já existe um cenário com esse nome."); return; }
+        const rebuilt = {};
+        for (const k of names) rebuilt[k === oldName ? newName : k] = state.cenarios[k];
+        state.cenarios = rebuilt;
+        state.cenario_ativo = newName;
+        await saveState();
+      } else if (action === "del") {
+        if (names.length <= 1) return;
+        if (!confirm(`Excluir o cenário "${state.cenario_ativo}"?`)) return;
+        delete state.cenarios[state.cenario_ativo];
+        state.cenario_ativo = Object.keys(state.cenarios)[0];
+        lastSolve = null;
+        await saveState();
+      }
+    }
+
+    async function loadMeta() {
+      const cen = getActiveScenario();
+      const qs = cen.ano && cen.semestre ? `?ano=${cen.ano}&semestre=${cen.semestre}` : "";
+      meta = await api(`/api/meta${qs}`);
+      const st = meta.stats || {};
+      document.getElementById("db-stats").textContent =
+        `${st.departamentos || 0} deptos · ${st.turmas || 0} turmas · ${st.horarios || 0} horários`;
+
+      const pSel = document.getElementById("periodo-select");
+      pSel.innerHTML = "";
+      if (!meta.periodos.length) {
+        pSel.innerHTML = '<option value="">Sem dados no banco</option>';
+      } else {
+        for (const p of meta.periodos) {
+          const opt = document.createElement("option");
+          opt.value = `${p.ano}-${p.semestre}`;
+          opt.textContent = `${p.ano}/${p.semestre}`;
+          pSel.appendChild(opt);
+        }
+        if (!cen.ano && meta.periodos.length) {
+          cen.ano = meta.periodos[0].ano;
+          cen.semestre = meta.periodos[0].semestre;
+        }
+        pSel.value = `${cen.ano}-${cen.semestre}`;
+      }
+
+      const dSel = document.getElementById("depto-select");
+      const prevDepto = dSel.value;
+      dSel.innerHTML = '<option value="">Todos os departamentos</option>';
+      for (const d of meta.departamentos) {
+        const opt = document.createElement("option");
+        opt.value = d.id_depto;
+        opt.textContent = `${d.sigla} — ${d.nome}`;
+        dSel.appendChild(opt);
+      }
+      dSel.value = prevDepto;
+
+      const cSel = document.getElementById("curso-select");
+      cSel.innerHTML = '<option value="">Todos os cursos</option>';
+      for (const c of meta.cursos) {
+        const opt = document.createElement("option");
+        opt.value = c.codigo_curso;
+        opt.textContent = `${c.codigo_curso} — ${c.nome_curso}`;
+        cSel.appendChild(opt);
+      }
+      cSel.value = cen.curso || "";
+    }
+
+    async function loadCatalog() {
+      const cen = getActiveScenario();
+      const params = new URLSearchParams();
+      if (cen.ano) params.set("ano", cen.ano);
+      if (cen.semestre) params.set("semestre", cen.semestre);
+      const idDepto = document.getElementById("depto-select").value;
+      if (idDepto) params.set("id_depto", idDepto);
+      const q = document.getElementById("search-input").value.trim();
+      if (q) params.set("q", q);
+      if (cen.curso) params.set("curso", cen.curso);
+      if (document.getElementById("only-course-check").checked) params.set("apenas_vaga_curso", "1");
+
+      const data = await api(`/api/catalogo?${params.toString()}`);
+      lastCatalogRaw = data.disciplinas || [];
+      renderCatalog(lastCatalogRaw);
+    }
+
+    function renderCatalog(rawDisciplinas) {
+      const box = document.getElementById("catalog-container");
+      const hideEad = document.getElementById("hide-ead-check").checked;
+      const hidePos = document.getElementById("hide-pos-check").checked;
+      const cen = getActiveScenario();
+
+      const disciplinas = rawDisciplinas.filter(d => {
+        const cod = String(d.codigo || "").toUpperCase();
+        if (hideEad && cod.startsWith("EAD")) return false;
+        if (hidePos && /^\d+$/.test(cod)) return false;
+        return true;
+      });
+
+      if (!disciplinas.length) {
+        box.innerHTML = '<div class="alert info">Nenhuma disciplina encontrada para os filtros atuais.</div>';
+        return;
+      }
+      box.innerHTML = "";
+      for (const d of disciplinas) {
+        const chosenItem = findDiscItem(d.codigo);
+        const isChosen = !!chosenItem;
+        const isObrig = chosenItem ? chosenItem.obrigatoria !== false : true;
+        const card = document.createElement("div");
+        card.className = `card${isChosen ? " selected" : ""}`;
+
+        const turmasHtml = d.turmas.slice(0, 4).map(t => {
+          const hrs = summarizeHorarios(t.horarios);
+          const docs = (t.docentes || []).map(x => x.nome).join(", ") || "Docente não definido";
+          const vagaBadge = cen.curso ? ` · ${formatVagasBadge(t, cen.curso)}` : "";
+          return `<div class="turma-mini"><b>Turma ${escapeHtml(t.turma)}</b> (${escapeHtml(t.situacao || "N/A")})${vagaBadge}<br><span class="muted">${escapeHtml(hrs)} · ${escapeHtml(docs)}</span></div>`;
+        }).join("");
+
+        card.innerHTML = `
+          <div class="card-head">
+            <div style="min-width:0">
+              <span class="code">${escapeHtml(d.codigo)}</span>
+              <span class="badge">${escapeHtml(d.depto_sigla)}</span>
+              <div>${escapeHtml(d.nome)}</div>
+            </div>
+            <div class="card-actions">
+              <button class="sm ${isChosen ? "danger" : "primary"}" data-toggle="${escapeHtml(d.codigo)}">
+                ${isChosen ? "Remover" : "+ Escolher"}
+              </button>
+              ${isChosen ? `<button class="sm ${isObrig ? "obrig-pill" : "opt-pill"}" data-obrig="${escapeHtml(d.codigo)}" title="Alternar entre Obrigatória e Opcional">${isObrig ? "Obrigatória" : "Opcional"}</button>` : ""}
+            </div>
+          </div>
+          <div class="muted">${d.turmas.length} turma(s)</div>
+          ${turmasHtml}
+          ${d.turmas.length > 4 ? `<div class="muted">+ ${d.turmas.length - 4} turma(s)...</div>` : ""}
+        `;
+
+        card.querySelector("[data-toggle]").addEventListener("click", async () => {
+          const cod = d.codigo.toUpperCase();
+          if (isChosen) {
+            cen.disciplinas = cen.disciplinas.filter(x => x.codigo.toUpperCase() !== cod);
+          } else {
+            const defaultTid = d.turmas.length ? d.turmas[0].id_turma : null;
+            cen.disciplinas.push({ codigo: cod, ativa: true, obrigatoria: true, turma_id: defaultTid, travada: false });
+          }
+          lastSolve = null;
+          await saveState();
+        });
+
+        const obrigBtn = card.querySelector("[data-obrig]");
+        if (obrigBtn) {
+          obrigBtn.addEventListener("click", async () => {
+            chosenItem.obrigatoria = !chosenItem.obrigatoria;
+            lastSolve = null;
+            await saveState();
+          });
+        }
+        box.appendChild(card);
+      }
+    }
+
+    function layoutDayColumns(turmaBlocks) {
+      // Agrupa blocos sobrepostos em clusters conectados e distribui em subcolunas lado a lado
+      const sorted = [...turmaBlocks].sort((a, b) => a.start - b.start || a.end - b.end);
+      const clusters = [];
+      let curr = [];
+      let clusterEnd = -1;
+      for (const b of sorted) {
+        if (!curr.length || b.start < clusterEnd) {
+          curr.push(b);
+          clusterEnd = Math.max(clusterEnd, b.end);
+        } else {
+          clusters.push(curr);
+          curr = [b];
+          clusterEnd = b.end;
+        }
+      }
+      if (curr.length) clusters.push(curr);
+
+      for (const cluster of clusters) {
+        const colEnds = [];
+        for (const b of cluster) {
+          let col = colEnds.findIndex(end => end <= b.start);
+          if (col === -1) {
+            col = colEnds.length;
+            colEnds.push(b.end);
+          } else {
+            colEnds[col] = b.end;
+          }
+          b.col = col;
+        }
+        const totalCols = colEnds.length;
+        for (const b of cluster) b.totalCols = totalCols;
+      }
+    }
+
+    function showPopover(ev, block) {
+      ev.stopPropagation();
+      const pop = document.getElementById("block-popover");
+      const cen = getActiveScenario();
+      const vagaHtml = cen.curso ? `<div><b>Vagas:</b> ${formatVagasBadge(block.rawTurma, cen.curso)}</div>` : "";
+      const docs = (block.rawTurma.docentes || []).map(x => x.nome).join(", ") || "Docente não definido";
+      pop.innerHTML = `
+        <div class="popover-head">
+          <div>
+            <span class="code">${escapeHtml(block.title)}</span>
+            <div style="font-weight:600;margin-top:2px">${escapeHtml(block.nomeDisciplina)}</div>
+          </div>
+          <button class="popover-close" id="popover-close-btn">✕</button>
+        </div>
+        <div><b>Horário:</b> ${escapeHtml(DAYS[block.dia - 1])} · ${escapeHtml(block.horarioStr)}</div>
+        <div><b>Sala:</b> ${escapeHtml(block.dependencia || "Não informada")}</div>
+        <div><b>Docente(s):</b> ${escapeHtml(docs)}</div>
+        ${vagaHtml}
+      `;
+      pop.classList.add("open");
+      const pad = 12;
+      const x = Math.min(window.innerWidth - 356, Math.max(pad, ev.clientX + 10));
+      const y = Math.min(window.innerHeight - 200, Math.max(pad, ev.clientY + 10));
+      pop.style.left = `${x}px`;
+      pop.style.top = `${y}px`;
+      document.getElementById("popover-close-btn").addEventListener("click", () => pop.classList.remove("open"));
+    }
+
+    function renderNoScheduleStrip(containerId, turmas) {
+      const el = document.getElementById(containerId);
+      const semHor = (turmas || []).filter(t => !(t.horarios && t.horarios.length));
+      if (!semHor.length) {
+        el.innerHTML = "";
+        return;
+      }
+      const cen = getActiveScenario();
+      const chips = semHor.map(t => {
+        const doc = shortDocente(t.docentes);
+        const vaga = cen.curso ? ` · ${formatVagasBadge(t, cen.curso)}` : "";
+        return `<div class="no-schedule-chip"><span class="code">${escapeHtml(t.codigo_disciplina)}-${escapeHtml(t.turma)}</span> ${escapeHtml(t.nome_disciplina)} <span class="muted">(${escapeHtml(doc)})</span>${vaga}</div>`;
+      }).join("");
+      el.innerHTML = `<div class="no-schedule-strip"><h4>Sem horário fixo (${semHor.length})</h4><div class="no-schedule-list">${chips}</div></div>`;
+    }
+
+    function renderTimetable(containerId, turmas, bloqueios) {
+      const container = document.getElementById(containerId);
+      const colorMap = buildColorMap(turmas);
+      const cen = getActiveScenario();
+      const blocksByDay = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [] };
+      const conflicts = [];
+      const renderedBlocks = [];
+
+      for (const b of bloqueios || []) {
+        blocksByDay[b.dia_numerico]?.push({
+          type: "bloqueio",
+          dia: b.dia_numerico,
+          start: toMin(b.hora_inicio),
+          end: toMin(b.hora_fim),
+          title: b.label || "Bloqueio",
+          sub: `${b.hora_inicio}-${b.hora_fim}`,
+        });
+      }
+
+      for (const t of turmas || []) {
+        for (const h of t.horarios || []) {
+          const docsFull = (t.docentes || []).map(x => x.nome).join(", ") || "Docente não definido";
+          const vagaInfo = cen.curso ? getTurmaVagasCurso(t, cen.curso) : null;
+          const vagaTxt = vagaInfo ? ` | Vagas (${cen.curso}): ${vagaInfo.livres}/${vagaInfo.ofer}` : "";
+          const horarioStr = `${h.hora_inicio.slice(0, 5)}-${h.hora_fim.slice(0, 5)}`;
+          blocksByDay[h.dia_numerico]?.push({
+            type: "turma",
+            dia: h.dia_numerico,
+            code: t.codigo_disciplina,
+            turma: t.turma,
+            nomeDisciplina: t.nome_disciplina || t.codigo_disciplina,
+            start: toMin(h.hora_inicio),
+            end: toMin(h.hora_fim),
+            title: `${t.codigo_disciplina}-${t.turma}`,
+            horarioStr,
+            dependencia: h.dependencia || "",
+            docenteShort: shortDocente(t.docentes),
+            tooltip: `${t.codigo_disciplina}-${t.turma} — ${t.nome_disciplina}\nHorário: ${DAYS[h.dia_numerico - 1]} ${horarioStr}\nSala: ${h.dependencia || "N/A"}\nDocente(s): ${docsFull}${vagaTxt}`,
+            color: colorMap.get(String(t.codigo_disciplina || "").toUpperCase()) || COLORS[0],
+            rawTurma: t,
+          });
+        }
+      }
+
+      // Detecta conflitos e calcula subcolunas para blocos de turma
+      for (const day of [1, 2, 3, 4, 5, 6]) {
+        const list = blocksByDay[day];
+        for (let i = 0; i < list.length; i++) {
+          for (let j = i + 1; j < list.length; j++) {
+            const a = list[i], b = list[j];
+            if (a.type === "bloqueio" && b.type === "bloqueio") continue;
+            if (a.start < b.end && b.start < a.end) {
+              a.conflict = true;
+              b.conflict = true;
+              conflicts.push(`${DAYS[day - 1]}: ${a.title} conflita com ${b.title}`);
+            }
+          }
+        }
+        layoutDayColumns(list.filter(x => x.type === "turma"));
+      }
+
+      let hoursHtml = "";
+      for (let h = 7; h <= 22; h++) {
+        const top = (h * 60 - START_MIN) * PX_PER_MIN;
+        hoursHtml += `<div class="tt-hour-label" style="top:${top}px">${String(h).padStart(2, "0")}:00</div>`;
+      }
+
+      let daysHtml = "";
+      for (let d = 1; d <= 6; d++) {
+        const itemsHtml = blocksByDay[d].map(item => {
+          const s = Math.max(START_MIN, item.start);
+          const e = Math.min(END_MIN, item.end);
+          const top = (s - START_MIN) * PX_PER_MIN;
+          const height = Math.max(24, (e - s) * PX_PER_MIN);
+          if (item.type === "bloqueio") {
+            return `<div class="tt-block bloqueio" style="top:${top}px;height:${height}px;" title="${escapeHtml(item.title)} (${escapeHtml(item.sub)})">
+              <b>${escapeHtml(item.title)}</b><div class="tt-sub">${escapeHtml(item.sub)}</div>
+            </div>`;
+          }
+          const idx = renderedBlocks.length;
+          renderedBlocks.push(item);
+          const col = item.col || 0;
+          const totalCols = item.totalCols || 1;
+          const leftCss = `calc(${(col / totalCols) * 100}% + 2px)`;
+          const widthCss = `calc(${(1 / totalCols) * 100}% - 4px)`;
+          const cls = `tt-block${item.conflict ? " conflict" : ""}`;
+          const style = `top:${top}px;height:${height}px;left:${leftCss};width:${widthCss};background:${item.color};`;
+          const depTxt = item.dependencia ? ` · ${item.dependencia}` : "";
+          return `<div class="${cls}" style="${style}" data-blk-idx="${idx}" title="${escapeHtml(item.tooltip)}">
+            <div class="tt-code">${escapeHtml(item.title)}</div>
+            <div class="tt-name">${escapeHtml(item.nomeDisciplina)}</div>
+            <div class="tt-sub">${escapeHtml(item.horarioStr)}${escapeHtml(depTxt)}</div>
+            <div class="tt-sub">${escapeHtml(item.docenteShort)}</div>
+          </div>`;
+        }).join("");
+        daysHtml += `<div class="tt-day">${itemsHtml}</div>`;
+      }
+
+      container.innerHTML = `
+        <div class="timetable">
+          <div class="tt-head">Hora</div>
+          ${DAYS.map(d => `<div class="tt-head">${d}</div>`).join("")}
+          <div class="tt-hours">${hoursHtml}</div>
+          ${daysHtml}
+        </div>
+      `;
+
+      container.querySelectorAll("[data-blk-idx]").forEach(el => {
+        el.addEventListener("click", (ev) => showPopover(ev, renderedBlocks[Number(el.dataset.blkIdx)]));
+      });
+      return conflicts;
+    }
+
+    function getManualSelectedTurmas() {
+      const selected = [];
+      for (const d of state.disciplinas_detalhes || []) {
+        const item = findDiscItem(d.codigo);
+        if (!item || item.ativa === false) continue;
+        const tid = item.turma_id;
+        const t = d.turmas.find(x => x.id_turma === tid) || d.turmas[0];
+        if (t) selected.push(t);
+      }
+      return selected;
+    }
+
+    function renderManual() {
+      const cen = getActiveScenario();
+      const list = document.getElementById("manual-chosen-list");
+      const detalhes = state.disciplinas_detalhes || [];
+
+      if (!detalhes.length) {
+        list.innerHTML = '<div class="muted">Nenhuma disciplina escolhida neste cenário. Vá à aba Catálogo para adicionar.</div>';
+      } else {
+        list.innerHTML = "";
+        for (const d of detalhes) {
+          const item = findDiscItem(d.codigo) || { codigo: d.codigo, ativa: true, obrigatoria: true, turma_id: null, travada: false };
+          const isAtiva = item.ativa !== false;
+          const isObrig = item.obrigatoria !== false;
+          const isLocked = !!item.travada && item.turma_id != null;
+          const selectedId = item.turma_id ?? (d.turmas[0]?.id_turma ?? null);
+          const selectedTurma = d.turmas.find(x => x.id_turma === selectedId) || null;
+
+          const card = document.createElement("div");
+          card.className = `chosen-item${isAtiva ? "" : " inactive"}`;
+
+          const opts = d.turmas.map(t => {
+            const hrs = summarizeHorarios(t.horarios);
+            const prof = shortDocente(t.docentes);
+            return `<option value="${t.id_turma}" ${t.id_turma === selectedId ? "selected" : ""}>Turma ${escapeHtml(t.turma)} · ${escapeHtml(hrs)} · ${escapeHtml(prof)}</option>`;
+          }).join("");
+
+          const docsFull = selectedTurma
+            ? ((selectedTurma.docentes || []).map(x => x.nome).join(", ") || "Docente não definido")
+            : "Sem turma";
+          const salas = selectedTurma
+            ? ([...new Set((selectedTurma.horarios || []).map(h => h.dependencia).filter(Boolean))].join(", ") || "Sala não informada")
+            : "";
+          const vagaHtml = selectedTurma && cen.curso ? formatVagasBadge(selectedTurma, cen.curso) : "";
+
+          card.innerHTML = `
+            <div class="chosen-head">
+              <button class="eye-btn ${isAtiva ? "" : "muted-off"}" data-eye="${escapeHtml(d.codigo)}" title="${isAtiva ? "Desativar temporariamente na grade e no solver" : "Reativar disciplina"}">
+                ${isAtiva ? "👁" : "🙈"}
+              </button>
+              <div class="chosen-title">
+                <span class="code">${escapeHtml(d.codigo)}</span>
+                <span class="disc-name" title="${escapeHtml(d.nome)}">${escapeHtml(d.nome)}</span>
+              </div>
+              <div class="chosen-head-btns">
+                <button class="sm ${isObrig ? "obrig-pill" : "opt-pill"}" data-obrig="${escapeHtml(d.codigo)}" title="Alternar entre Obrigatória e Opcional">
+                  ${isObrig ? "Obrig." : "Opc."}
+                </button>
+                <button class="sm danger" data-rm="${escapeHtml(d.codigo)}" title="Remover disciplina">×</button>
+              </div>
+            </div>
+            <select data-sel="${escapeHtml(d.codigo)}">${opts || '<option value="">Sem turmas</option>'}</select>
+            <div class="chosen-meta">
+              <div class="chosen-meta-text">
+                <div><b>Prof.:</b> ${escapeHtml(docsFull)}</div>
+                ${salas ? `<div><b>Sala:</b> ${escapeHtml(salas)}</div>` : ""}
+                ${vagaHtml ? `<div>${vagaHtml}</div>` : ""}
+              </div>
+              <button class="sm ${isLocked ? "active-lock" : ""}" data-lock="${escapeHtml(d.codigo)}" title="Fixa esta turma no gerador da Aba 3" style="flex-shrink:0">
+                ${isLocked ? "🔒 Destravar" : "🔓 Travar"}
+              </button>
+            </div>
+          `;
+
+          card.querySelector("[data-eye]").addEventListener("click", async () => {
+            item.ativa = !isAtiva;
+            lastSolve = null;
+            await saveState();
+          });
+          card.querySelector("[data-obrig]").addEventListener("click", async () => {
+            item.obrigatoria = !isObrig;
+            lastSolve = null;
+            await saveState();
+          });
+          card.querySelector("[data-sel]").addEventListener("change", async (e) => {
+            const tid = e.target.value ? Number(e.target.value) : null;
+            item.turma_id = tid;
+            if (tid == null) item.travada = false;
+            lastSolve = null;
+            await saveState();
+          });
+          card.querySelector("[data-lock]").addEventListener("click", async () => {
+            if (item.travada) {
+              item.travada = false;
+            } else if (selectedId != null) {
+              item.turma_id = selectedId;
+              item.travada = true;
+            }
+            lastSolve = null;
+            await saveState();
+          });
+          card.querySelector("[data-rm]").addEventListener("click", async () => {
+            cen.disciplinas = cen.disciplinas.filter(x => x.codigo.toUpperCase() !== d.codigo.toUpperCase());
+            lastSolve = null;
+            await saveState();
+          });
+          list.appendChild(card);
+        }
+      }
+
+      // Bloqueios
+      const bList = document.getElementById("bloqueios-list");
+      const bloqs = cen.bloqueios || [];
+      if (!bloqs.length) {
+        bList.innerHTML = '<div class="muted">Nenhum bloqueio pessoal configurado.</div>';
+      } else {
+        bList.innerHTML = bloqs.map((b, i) => `
+          <div class="row turma-mini" style="margin-top:4px">
+            <span><b>${DAYS_SHORT[b.dia_numerico - 1]}</b> ${escapeHtml(b.hora_inicio)}-${escapeHtml(b.hora_fim)} (${escapeHtml(b.label)})</span>
+            <button class="sm danger" data-del-bloq="${i}">×</button>
+          </div>
+        `).join("");
+        bList.querySelectorAll("[data-del-bloq]").forEach(btn => {
+          btn.addEventListener("click", async () => {
+            cen.bloqueios.splice(Number(btn.dataset.delBloq), 1);
+            lastSolve = null;
+            await saveState();
+          });
+        });
+      }
+
+      const selectedTurmas = getManualSelectedTurmas();
+      document.getElementById("manual-metrics").textContent = computeGridSummary(selectedTurmas);
+      const conflicts = renderTimetable("manual-grid", selectedTurmas, bloqs);
+      renderNoScheduleStrip("manual-no-schedule", selectedTurmas);
+      const confBox = document.getElementById("manual-conflicts");
+      confBox.innerHTML = conflicts.length
+        ? `<div class="alert"><b>Conflitos detectados:</b><br>${conflicts.map(escapeHtml).join("<br>")}</div>`
+        : "";
+    }
+
+    async function copyEnrollmentSummary(turmas, btnEl) {
+      if (!turmas || !turmas.length) {
+        alert("Nenhuma turma ativa para copiar.");
+        return;
+      }
+      const cen = getActiveScenario();
+      const header = `Grade ${state.cenario_ativo}${cen.ano ? ` (${cen.ano}/${cen.semestre})` : ""}${cen.curso ? ` — Curso ${cen.curso}` : ""}`;
+      const lines = [header, "=".repeat(header.length)];
+      for (const t of turmas) {
+        const hrs = summarizeHorarios(t.horarios);
+        const docs = (t.docentes || []).map(x => x.nome).join(", ") || "Docente não definido";
+        const v = cen.curso ? getTurmaVagasCurso(t, cen.curso) : null;
+        const vagaTxt = v ? ` | Vagas (${cen.curso}): ${v.livres}/${v.ofer}` : "";
+        lines.push(`${t.codigo_disciplina}-${t.turma} — ${t.nome_disciplina}`);
+        lines.push(`  Horário: ${hrs} | Docente: ${docs}${vagaTxt}`);
+      }
+      await navigator.clipboard.writeText(lines.join("\n"));
+      const orig = btnEl.textContent;
+      btnEl.textContent = "Copiado!";
+      setTimeout(() => { btnEl.textContent = orig; }, 1600);
+    }
+
+    async function exportIcs(turmas) {
+      if (!turmas || !turmas.length) {
+        alert("Nenhuma turma ativa para exportar.");
+        return;
+      }
+      const resp = await fetch("/api/export.ics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cal_name: `sigax-grade (${state.cenario_ativo})`,
+          turmas,
+        }),
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+        alert(`Erro ao exportar .ics: ${err.error}`);
+        return;
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const slug = state.cenario_ativo.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "grade";
+      a.href = url;
+      a.download = `grade-${slug}.ics`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    async function runSolve() {
+      const cen = getActiveScenario();
+      cen.preferencias = {
+        apenas_abertas: document.getElementById("pref-abertas").checked,
+        exigir_vaga_curso: document.getElementById("pref-vaga-curso").checked,
+        ordenacao: document.getElementById("sort-select").value,
+        modo_opcionais: document.getElementById("modo-opc-select").value,
+        qtd_opcionais: Number(document.getElementById("qtd-opc-input").value || 0),
+      };
+      await saveState();
+      lastSolve = await api("/api/combinacoes", { method: "POST", body: JSON.stringify({}) });
+      activeComboIdx = 0;
+      renderSolve();
+    }
+
+    function renderSolve() {
+      const cen = getActiveScenario();
+      const sum = document.getElementById("solve-summary");
+      const list = document.getElementById("combo-list");
+      if (!lastSolve) return;
+
+      if (lastSolve.total_combinacoes === 0) {
+        const diag = lastSolve.diagnostico || {};
+        const itens = [
+          ...(diag.disciplinas_sem_turmas || []).map(x => `<li><b>${escapeHtml(x.codigo)}</b>: ${escapeHtml(x.motivo)}</li>`),
+          ...(diag.pares_incompativeis || []).map(x => `<li><b>${escapeHtml(x.disciplina_a)} × ${escapeHtml(x.disciplina_b)}</b>: ${escapeHtml(x.motivo)}</li>`),
+        ].join("");
+        sum.innerHTML = `
+          <div class="alert">
+            <b>0 combinações válidas encontradas.</b><br>
+            ${escapeHtml(diag.resumo || "")}
+            ${itens ? `<ul style="margin:6px 0 0 18px">${itens}</ul>` : ""}
+          </div>
+        `;
+        list.innerHTML = '<div class="muted">Ajuste bloqueios, turmas travadas, modo de opcionais ou disciplinas escolhidas.</div>';
+        document.getElementById("combo-metrics").textContent = computeGridSummary([]);
+        renderTimetable("combo-grid", [], cen.bloqueios);
+        renderNoScheduleStrip("combo-no-schedule", []);
+        return;
+      }
+
+      const opcSet = new Set((cen.disciplinas || []).filter(d => d.obrigatoria === false).map(d => d.codigo.toUpperCase()));
+      const trunc = lastSolve.contagem_truncada ? " (limite atingido)" : "";
+      sum.innerHTML = `<div class="alert info"><b>${lastSolve.total_combinacoes}</b> combinação(ões) válida(s)${trunc}. Exibindo top ${lastSolve.combinacoes.length}.</div>`;
+      list.innerHTML = "";
+
+      lastSolve.combinacoes.forEach((combo, idx) => {
+        const m = combo.metricas;
+        const card = document.createElement("div");
+        card.className = `combo-card${idx === activeComboIdx ? " active" : ""}`;
+        const turmasPills = combo.turmas.map(t => {
+          const isOpc = opcSet.has(String(t.codigo_disciplina || "").toUpperCase());
+          return `<span class="pill${isOpc ? " opc" : ""}">${escapeHtml(t.codigo_disciplina)}-${escapeHtml(t.turma)}${isOpc ? " (opc)" : ""}</span>`;
+        }).join("");
+        const vagaStr = cen.curso ? ` · ${m.vagas_curso_livres}/${m.vagas_curso_ofer} vagas (${escapeHtml(cen.curso)})` : "";
+        card.innerHTML = `
+          <div class="row">
+            <b>#${idx + 1}</b>
+            <button class="sm" data-apply="${idx}">Aplicar no Montador</button>
+          </div>
+          <div class="muted">
+            ${m.dias_ativos} dia(s) · ${m.janelas_minutos} min janela · ${m.hora_mais_cedo || "--"}–${m.hora_mais_tarde || "--"}${vagaStr}
+          </div>
+          <div>${turmasPills}</div>
+        `;
+        card.addEventListener("click", (e) => {
+          if (e.target.dataset.apply !== undefined) return;
+          activeComboIdx = idx;
+          renderSolve();
+        });
+        card.querySelector("[data-apply]").addEventListener("click", async () => {
+          const comboCodes = new Set(combo.turmas.map(t => t.codigo_disciplina.toUpperCase()));
+          for (const item of cen.disciplinas) {
+            const t = combo.turmas.find(x => x.codigo_disciplina.toUpperCase() === item.codigo.toUpperCase());
+            if (t) {
+              item.ativa = true;
+              item.turma_id = t.id_turma;
+              item.travada = true;
+            } else if (item.obrigatoria === false && !comboCodes.has(item.codigo.toUpperCase())) {
+              item.ativa = false;
+            }
+          }
+          await saveState();
+          switchTab("manual");
+        });
+        list.appendChild(card);
+      });
+
+      const current = lastSolve.combinacoes[activeComboIdx];
+      const currTurmas = current ? current.turmas : [];
+      document.getElementById("combo-metrics").textContent = computeGridSummary(currTurmas);
+      renderTimetable("combo-grid", currTurmas, cen.bloqueios);
+      renderNoScheduleStrip("combo-no-schedule", currTurmas);
+    }
+
+    function switchTab(tabName) {
+      activeTab = tabName;
+      document.getElementById("block-popover").classList.remove("open");
+      document.querySelectorAll("nav.tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === tabName));
+      document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === `tab-${tabName}`));
+      if (tabName === "manual") renderManual();
+      if (tabName === "combinacoes") {
+        const cen = getActiveScenario();
+        if (!lastSolve && (cen.disciplinas || []).length) runSolve();
+      }
+    }
+
+    async function init() {
+      document.addEventListener("click", (ev) => {
+        const pop = document.getElementById("block-popover");
+        if (pop.classList.contains("open") && !pop.contains(ev.target)) {
+          pop.classList.remove("open");
+        }
+      });
+
+      document.addEventListener("keydown", (ev) => {
+        if (activeTab !== "combinacoes" || !lastSolve || !lastSolve.combinacoes.length) return;
+        const tag = (ev.target && ev.target.tagName) || "";
+        if (["INPUT", "SELECT", "TEXTAREA"].includes(tag)) return;
+        if (ev.key === "ArrowRight") {
+          activeComboIdx = Math.min(lastSolve.combinacoes.length - 1, activeComboIdx + 1);
+          renderSolve();
+        } else if (ev.key === "ArrowLeft") {
+          activeComboIdx = Math.max(0, activeComboIdx - 1);
+          renderSolve();
+        }
+      });
+
+      document.querySelectorAll("nav.tabs button").forEach(btn => {
+        btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+      });
+
+      state = await api("/api/escolhidas");
+      await loadMeta();
+      syncControlsFromState();
+      renderScenarioBars();
+
+      // Eventos de cenário (Aba 2 e Aba 3)
+      document.querySelectorAll(".scenario-select").forEach(sel => {
+        sel.addEventListener("change", async (e) => {
+          state.cenario_ativo = e.target.value;
+          lastSolve = null;
+          await saveState();
+          await loadMeta();
+          await loadCatalog();
+        });
+      });
+      document.querySelectorAll("[data-sc-action]").forEach(btn => {
+        btn.addEventListener("click", () => handleScenarioAction(btn.dataset.scAction));
+      });
+
+      document.getElementById("periodo-select").addEventListener("change", async (e) => {
+        const cen = getActiveScenario();
+        const [a, s] = e.target.value.split("-").map(Number);
+        cen.ano = a || null;
+        cen.semestre = s || null;
+        lastSolve = null;
+        await saveState();
+        await loadMeta();
+        await loadCatalog();
+      });
+
+      document.getElementById("curso-select").addEventListener("change", async (e) => {
+        const cen = getActiveScenario();
+        cen.curso = e.target.value;
+        lastSolve = null;
+        await saveState();
+        await loadCatalog();
+      });
+
+      document.getElementById("btn-reload-catalog").addEventListener("click", loadCatalog);
+      document.getElementById("depto-select").addEventListener("change", loadCatalog);
+      document.getElementById("only-course-check").addEventListener("change", loadCatalog);
+      document.getElementById("hide-ead-check").addEventListener("change", () => renderCatalog(lastCatalogRaw));
+      document.getElementById("hide-pos-check").addEventListener("change", () => renderCatalog(lastCatalogRaw));
+      document.getElementById("search-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") loadCatalog();
+      });
+
+      document.getElementById("btn-add-bloqueio").addEventListener("click", async () => {
+        const cen = getActiveScenario();
+        const dias = Array.from(document.querySelectorAll('#bloq-dias input[type="checkbox"]:checked')).map(cb => Number(cb.value));
+        const ini = document.getElementById("bloq-ini").value;
+        const fim = document.getElementById("bloq-fim").value;
+        const label = document.getElementById("bloq-label").value.trim() || "Bloqueio";
+        if (!dias.length) {
+          alert("Selecione pelo menos um dia da semana.");
+          return;
+        }
+        if (!ini || !fim || toMin(fim) <= toMin(ini)) {
+          alert("Horário de fim deve ser maior que o de início.");
+          return;
+        }
+        for (const dia of dias) {
+          cen.bloqueios.push({ dia_numerico: dia, hora_inicio: ini, hora_fim: fim, label });
+        }
+        document.getElementById("bloq-label").value = "";
+        lastSolve = null;
+        await saveState();
+      });
+
+      document.getElementById("modo-opc-select").addEventListener("change", (e) => {
+        document.getElementById("qtd-opc-input").style.display = e.target.value === "exato" ? "inline-block" : "none";
+      });
+      document.getElementById("btn-solve").addEventListener("click", runSolve);
+
+      document.getElementById("btn-copy-manual").addEventListener("click", (e) => copyEnrollmentSummary(getManualSelectedTurmas(), e.target));
+      document.getElementById("btn-ics-manual").addEventListener("click", () => exportIcs(getManualSelectedTurmas()));
+      document.getElementById("btn-copy-combo").addEventListener("click", (e) => {
+        const curr = lastSolve && lastSolve.combinacoes[activeComboIdx];
+        copyEnrollmentSummary(curr ? curr.turmas : [], e.target);
+      });
+      document.getElementById("btn-ics-combo").addEventListener("click", () => {
+        const curr = lastSolve && lastSolve.combinacoes[activeComboIdx];
+        exportIcs(curr ? curr.turmas : []);
+      });
+
+      await loadCatalog();
+      renderManual();
+    }
+
+    init().catch(err => {
+      document.getElementById("db-stats").textContent = `Erro: ${err.message}`;
+    });
+  </script>
+</body>
+</html>

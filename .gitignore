@@ -1,0 +1,21 @@
+# Credenciais e segredos locais
+.env
+.env.*
+!.env.example
+
+# Dados locais gerados em runtime
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python / Ferramentas
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/

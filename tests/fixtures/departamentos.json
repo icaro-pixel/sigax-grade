@@ -1,0 +1,8 @@
+{
+  "content": [
+    { "idDepto": 10, "depto": "DCC", "nome": "DEPARTAMENTO DE CIÊNCIA DA COMPUTAÇÃO" },
+    { "idDepto": 20, "depto": "MAT", "nome": "DEPARTAMENTO DE MATEMÁTICA" }
+  ],
+  "last": true,
+  "totalPages": 1
+}

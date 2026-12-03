@@ -275,3 +275,69 @@ def test_fronteiras_horario_sem_horario_e_truncamento() -> None:
     r_trunc = solve_grades([m1, m2], max_contagem=5)
     assert r_trunc["total_combinacoes"] == 5
     assert r_trunc["contagem_truncada"] is True
+
+
+def test_modo_faixa_retorna_quantidades_intermediarias() -> None:
+    a = {**_disc("OPT1", [_turma(1, "OPT1", "A", [(1, "08:00", "10:00")])]), "obrigatoria": False}
+    b = {**_disc("OPT2", [_turma(2, "OPT2", "A", [(1, "10:00", "12:00")])]), "obrigatoria": False}
+    # C sobrepõe A e B, mas A e B são compatíveis entre si
+    c = {**_disc("OPT3", [_turma(3, "OPT3", "A", [(1, "09:00", "11:00")])]), "obrigatoria": False}
+    discs = [a, b, c]
+
+    faixa = solve_grades(discs, modo_opcionais="faixa", min_opcionais=1, max_opcionais=3)
+    conjuntos = {
+        frozenset(t["codigo_disciplina"] for t in combo["turmas"])
+        for combo in faixa["combinacoes"]
+    }
+    assert conjuntos == {
+        frozenset({"OPT1", "OPT2"}),
+        frozenset({"OPT1"}),
+        frozenset({"OPT2"}),
+        frozenset({"OPT3"}),
+    }
+    assert faixa["total_combinacoes"] == 4
+
+    # "maximo" só devolve o empacotamento completo {A, B}
+    maximo = solve_grades(discs, modo_opcionais="maximo")
+    assert maximo["total_combinacoes"] == 1
+    assert {t["codigo_disciplina"] for t in maximo["combinacoes"][0]["turmas"]} == {
+        "OPT1",
+        "OPT2",
+    }
+
+
+def test_max_horas_semana_filtra_acima_do_teto_e_preserva_dentro() -> None:
+    obrig = _disc("M", [_turma(1, "M", "A", [(1, "08:00", "10:00")])])
+    o1 = {**_disc("O1", [_turma(2, "O1", "A", [(1, "10:00", "12:00")])]), "obrigatoria": False}
+    o2 = {**_disc("O2", [_turma(3, "O2", "A", [(1, "12:00", "14:00")])]), "obrigatoria": False}
+    discs = [obrig, o1, o2]
+
+    sem_teto = solve_grades(discs, modo_opcionais="maximo")
+    assert sem_teto["total_combinacoes"] == 1
+    assert sem_teto["combinacoes"][0]["metricas"]["carga_horaria_horas"] == 6.0
+
+    # Teto de 4h descarta a combinação de 6h e mantém as de 4h
+    com_teto = solve_grades(discs, modo_opcionais="maximo", max_horas_semana=4)
+    assert com_teto["total_combinacoes"] == 2
+    assert all(c["metricas"]["carga_horaria_minutos"] <= 240 for c in com_teto["combinacoes"])
+    assert all(c["metricas"]["carga_horaria_horas"] == 4.0 for c in com_teto["combinacoes"])
+
+
+def test_ordenacao_mais_materias_e_metricas_de_carga_horaria() -> None:
+    obrig = _disc("M", [_turma(1, "M", "A", [(1, "08:00", "10:00")])])
+    o1 = {**_disc("O1", [_turma(2, "O1", "A", [(1, "10:00", "12:00")])]), "obrigatoria": False}
+    o2 = {**_disc("O2", [_turma(3, "O2", "A", [(1, "12:00", "14:00")])]), "obrigatoria": False}
+
+    res = solve_grades(
+        [obrig, o1, o2],
+        modo_opcionais="faixa",
+        min_opcionais=0,
+        max_opcionais=2,
+        ordenacao="mais_materias",
+    )
+    assert res["total_combinacoes"] == 4
+    primeira = res["combinacoes"][0]
+    assert len(primeira["turmas"]) == 3
+    assert primeira["metricas"]["carga_horaria_minutos"] == 360
+    assert primeira["metricas"]["carga_horaria_horas"] == 6.0
+    assert [len(c["turmas"]) for c in res["combinacoes"]] == [3, 2, 2, 1]

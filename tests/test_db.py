@@ -188,3 +188,20 @@ def test_filtro_vagas_livres_rejeita_lotada_e_preserva_departamentos() -> None:
             apenas_com_vaga_curso=True,
         )
         assert [d["codigo"] for d in com_vaga] == ["MAT154"]
+
+
+def test_list_departamentos_apenas_com_turmas_e_stats() -> None:
+    with GradeDB(":memory:") as db:
+        _seed_db(db)
+
+        # Fixture tem DCC e MAT, mas só DCC possui turmas
+        assert len(db.list_departamentos()) == 2
+        com_turmas = db.list_departamentos(apenas_com_turmas=True)
+        assert [d["sigla"] for d in com_turmas] == ["DCC"]
+        assert com_turmas[0]["total_disciplinas"] == 3
+        assert com_turmas[0]["total_turmas"] == 5
+
+        assert db.get_stats()["departamentos_com_turmas"] == 1
+
+        # Período sem turmas não deve listar departamento algum
+        assert db.list_departamentos(apenas_com_turmas=True, ano=2027, semestre=2) == []

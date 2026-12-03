@@ -333,3 +333,84 @@ def test_generate_ics_campos_rfc5545() -> None:
     assert "DTSTART;TZID=America/Sao_Paulo:20270308T080000\r\n" in ics
     assert "DTEND;TZID=America/Sao_Paulo:20270308T100000\r\n" in ics
     assert "RRULE:FREQ=WEEKLY;BYDAY=MO\r\n" in ics
+
+
+def test_meta_apenas_com_turmas_e_faixa_aplicada_nas_combinacoes(tmp_path: Path) -> None:
+    db_path = tmp_path / "sigax.db"
+    state_path = tmp_path / "escolhidas.json"
+
+    with GradeDB(db_path) as db:
+        _seed(db)
+        server = create_server(
+            db=db, state_path=state_path, web_dir=WEB_DIR, host="127.0.0.1", port=0
+        )
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            # Fixture tem DCC e MAT, mas só DCC possui turmas
+            status, meta = _http_json(f"{base}/api/meta?ano=2027&semestre=1")
+            assert status == 200
+            assert [d["sigla"] for d in meta["departamentos"]] == ["DCC"]
+            assert meta["stats"]["departamentos_com_turmas"] == 1
+            assert meta["departamentos"][0]["total_turmas"] == 5
+            assert meta["departamentos"][0]["total_disciplinas"] == 3
+
+            payload = {
+                "ano": 2027,
+                "semestre": 1,
+                "curso": "35A",
+                "disciplinas": [
+                    {"codigo": "DCC008", "ativa": True, "obrigatoria": True},
+                    {"codigo": "DCC012", "ativa": True, "obrigatoria": False},
+                    {"codigo": "DCC025", "ativa": True, "obrigatoria": False},
+                ],
+                "bloqueios": [],
+                "preferencias": {
+                    "apenas_abertas": True,
+                    "exigir_vaga_curso": False,
+                    "ordenacao": "menos_janelas",
+                    "modo_opcionais": "faixa",
+                    "qtd_opcionais": 0,
+                    "min_opcionais": 1,
+                    "max_opcionais": 2,
+                    "max_horas_semana": 20,
+                },
+            }
+            status, saved = _http_json(f"{base}/api/escolhidas", method="PUT", payload=payload)
+            assert status == 200
+            prefs = saved["preferencias"]
+            assert prefs["modo_opcionais"] == "faixa"
+            assert prefs["min_opcionais"] == 1
+            assert prefs["max_opcionais"] == 2
+            assert prefs["max_horas_semana"] == 20
+
+            status, loaded = _http_json(f"{base}/api/escolhidas")
+            assert status == 200
+            assert loaded["preferencias"] == prefs
+
+            # GET + POST usam a faixa persistida (inclui combinações de 1 e 2 opcionais)
+            status, solved = _http_json(f"{base}/api/combinacoes", method="POST", payload={})
+            assert status == 200
+            assert solved["total_combinacoes"] > 0
+            opcionais = {c["metricas"]["opcionais_incluidas"] for c in solved["combinacoes"]}
+            assert 2 in opcionais
+            assert 1 in opcionais
+
+            # Teto de 5h de carga semanal filtra as combinações mais longas
+            payload["preferencias"]["max_horas_semana"] = 5
+            status, saved_teto = _http_json(f"{base}/api/escolhidas", method="PUT", payload=payload)
+            assert status == 200
+            assert saved_teto["preferencias"]["max_horas_semana"] == 5
+            status, ceiling_5h = _http_json(f"{base}/api/combinacoes", method="POST", payload={})
+            assert status == 200
+            assert all(
+                c["metricas"]["carga_horaria_minutos"] <= 300 for c in ceiling_5h["combinacoes"]
+            )
+            assert ceiling_5h["total_combinacoes"] < solved["total_combinacoes"]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)

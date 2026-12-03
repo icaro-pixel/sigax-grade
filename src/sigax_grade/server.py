@@ -470,7 +470,9 @@ def create_server(
                         payload = {
                             "stats": db.get_stats(),
                             "periodos": db.list_periodos(),
-                            "departamentos": db.list_departamentos(),
+                            "departamentos": db.list_departamentos(
+                                apenas_com_turmas=True, ano=ano, semestre=semestre
+                            ),
                             "cursos": db.list_cursos(ano=ano, semestre=semestre),
                         }
                     self._send_json(HTTPStatus.OK, payload)
@@ -616,6 +618,8 @@ def create_server(
                     d["ativa"] = bool(info.get("ativa", True))
                     d["obrigatoria"] = bool(info.get("obrigatoria", True))
 
+                extras = _normalize_prefs_extras(pref)
+
                 result = solve_grades(
                     disciplinas,
                     turmas_travadas=turmas_travadas,
@@ -626,6 +630,9 @@ def create_server(
                     ordenacao=str(pref.get("ordenacao") or "menos_janelas"),
                     modo_opcionais=str(pref.get("modo_opcionais") or "nenhuma"),
                     qtd_opcionais=int(pref.get("qtd_opcionais") or 0),
+                    min_opcionais=extras["min_opcionais"],
+                    max_opcionais=extras["max_opcionais"],
+                    max_horas_semana=extras["max_horas_semana"],
                     max_retornadas=int(body.get("max_retornadas", 200)),
                 )
                 self._send_json(HTTPStatus.OK, result)

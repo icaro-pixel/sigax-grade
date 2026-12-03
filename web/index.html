@@ -124,6 +124,22 @@
     .filter-bar input[type="search"] { flex: 1; min-width: 220px; }
     label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--muted); cursor: pointer; user-select: none; }
 
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .depto-chip {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .depto-chip.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent);
+      color: #e0f2fe;
+      font-weight: 600;
+    }
+
     .catalog-grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
@@ -154,6 +170,15 @@
 
     .split { display: grid; grid-template-columns: 400px minmax(0, 1fr); gap: 16px; align-items: start; }
     @media (max-width: 1024px) { .split { grid-template-columns: 1fr; } }
+    .grid-sticky {
+      position: sticky;
+      top: 12px;
+      align-self: start;
+      min-width: 0;
+    }
+    @media (max-width: 1024px) {
+      .grid-sticky { position: static; top: auto; }
+    }
 
     .side-box {
       background: var(--panel);
@@ -311,6 +336,10 @@
       box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.6), 0 0 0 1px rgba(239, 68, 68, 0.55);
       z-index: 3;
     }
+    .tt-block.is-opc {
+      border-style: dashed;
+      opacity: 0.85;
+    }
     .tt-block.bloqueio {
       left: 2px;
       right: 2px;
@@ -376,6 +405,38 @@
       background: rgba(56, 189, 248, 0.1);
       color: #bae6fd;
     }
+    .rules-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      margin-bottom: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 250px;
+      overflow-y: auto;
+    }
+    .rules-panel:empty { display: none; }
+    .rules-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; font-size: 0.88rem; }
+    .rule-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto minmax(220px, 340px);
+      gap: 8px;
+      align-items: center;
+    }
+    .rule-row select { font-size: 0.78rem; padding: 3px 6px; max-width: 100%; }
+    .rule-name { display: flex; gap: 6px; min-width: 0; font-size: 0.82rem; }
+    .rule-name .rule-nome {
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--muted);
+    }
+    @media (max-width: 760px) {
+      .rule-row { grid-template-columns: 1fr; }
+    }
     .combo-list {
       display: flex;
       flex-direction: column;
@@ -412,7 +473,9 @@
         <select id="periodo-select"></select>
       </label>
       <label class="muted">Curso:
-        <select id="curso-select"><option value="">Todos os cursos</option></select>
+        <input id="curso-input" list="curso-datalist" placeholder="Filtrar curso (ex.: 35A ou Estatística)..." style="width:260px" autocomplete="off" />
+        <button class="sm" id="btn-clear-curso" title="Limpar filtro de curso">×</button>
+        <datalist id="curso-datalist"></datalist>
       </label>
     </div>
   </header>
@@ -427,8 +490,14 @@
     <!-- ABA 1: CATÁLOGO -->
     <section id="tab-catalogo" class="tab-panel active">
       <div class="filter-bar">
-        <select id="depto-select"><option value="">Todos os departamentos</option></select>
+        <div id="depto-chips" class="chip-row"></div>
+        <input id="depto-search-input" list="depto-datalist" placeholder="Filtrar departamento..." autocomplete="off" style="display:none;width:240px" />
+        <datalist id="depto-datalist"></datalist>
         <input id="search-input" type="search" placeholder="Buscar por código, nome ou docente (ex.: DCC008)..." />
+        <label class="check" title="Mantém só disciplinas com ao menos uma turma aberta sem conflito com as obrigatórias e os bloqueios">
+          <input id="only-compat-check" type="checkbox" />
+          Só compatíveis com Obrigatórias + Bloqueios
+        </label>
         <label class="check">
           <input id="only-course-check" type="checkbox" />
           Apenas com vaga livre p/ meu curso
@@ -460,7 +529,12 @@
         </div>
         <div class="metrics-chip" id="manual-metrics">0 matérias ativas · 0h/semana · 0 dias no campus</div>
         <div class="scenario-group">
+          <label class="check" title="Renderiza só as obrigatórias na grade (não altera as disciplinas escolhidas)">
+            <input id="hide-opc-manual" type="checkbox" />
+            Ocultar Opcionais na grade
+          </label>
           <button class="sm" id="btn-copy-manual">Copiar resumo p/ matrícula</button>
+          <button class="sm" id="btn-png-manual">Exportar PNG</button>
           <button class="sm primary" id="btn-ics-manual">Exportar .ics</button>
         </div>
       </div>
@@ -492,7 +566,7 @@
           <div id="bloqueios-list"></div>
         </div>
 
-        <div style="min-width:0">
+        <div class="grid-sticky">
           <div id="manual-conflicts"></div>
           <div id="manual-grid" class="grid-wrap"></div>
           <div id="manual-no-schedule"></div>
@@ -515,6 +589,7 @@
         <div class="metrics-chip" id="combo-metrics">0 matérias ativas · 0h/semana · 0 dias no campus</div>
         <div class="scenario-group">
           <button class="sm" id="btn-copy-combo">Copiar resumo p/ matrícula</button>
+          <button class="sm" id="btn-png-combo">Exportar PNG</button>
           <button class="sm primary" id="btn-ics-combo">Exportar .ics</button>
         </div>
       </div>
@@ -527,6 +602,7 @@
             <option value="mais_tarde">Começar mais tarde</option>
             <option value="mais_cedo">Terminar mais cedo</option>
             <option value="mais_vagas_curso">Mais vagas p/ meu curso</option>
+            <option value="mais_materias">Mais matérias</option>
           </select>
         </label>
         <label class="muted">Opcionais:
@@ -534,9 +610,19 @@
             <option value="nenhuma">Nenhuma</option>
             <option value="maximo">Máximo possível</option>
             <option value="exato">Exato N</option>
+            <option value="faixa">Faixa (mín–máx)</option>
           </select>
         </label>
         <input id="qtd-opc-input" type="number" min="0" max="20" value="1" style="width:68px;display:none" title="Quantidade exata de opcionais" />
+        <label class="muted" id="wrap-min-opc" style="display:none">Mín
+          <input id="min-opc-input" type="number" min="0" max="20" value="0" style="width:60px" title="Mínimo de opcionais na faixa" />
+        </label>
+        <label class="muted" id="wrap-max-opc" style="display:none">Máx
+          <input id="max-opc-input" type="number" min="0" max="20" placeholder="∞" style="width:60px" title="Máximo de opcionais na faixa (vazio = sem teto)" />
+        </label>
+        <label class="muted">Máx h/sem:
+          <input id="max-horas-input" type="number" placeholder="Sem teto" step="2" min="2" max="60" style="width:96px" title="Teto de horas semanais da grade" />
+        </label>
         <label class="check">
           <input id="pref-abertas" type="checkbox" checked />
           Apenas turmas abertas
@@ -548,13 +634,14 @@
         <button id="btn-solve" class="primary">Calcular Combinações</button>
       </div>
 
+      <div id="combo-rules-panel" class="rules-panel"></div>
       <div id="solve-summary"></div>
       <div class="split">
         <div class="side-box">
           <h3>Resultados Ranqueados <span class="muted" style="font-weight:400">(← / →)</span></h3>
           <div id="combo-list" class="combo-list"></div>
         </div>
-        <div style="min-width:0">
+        <div class="grid-sticky">
           <div id="combo-grid" class="grid-wrap"></div>
           <div id="combo-no-schedule"></div>
         </div>
@@ -571,6 +658,7 @@
       "#2563eb", "#0d9488", "#7c3aed", "#db2777", "#d97706", "#059669", "#4f46e5",
       "#c026d3", "#0284c7", "#65a30d", "#e11d48", "#ea580c", "#0891b2", "#9333ea"
     ];
+    const COLOR_BY_CODE = new Map();
     const START_MIN = 7 * 60;  // 07:00
     const END_MIN = 23 * 60;   // 23:00
     const PX_PER_MIN = 48 / 60;
@@ -598,6 +686,8 @@
     let lastSolve = null;
     let activeComboIdx = 0;
     let activeTab = "catalogo";
+    let selectedDeptoId = "";
+    let solveTimer = null;
 
     async function api(url, opts = {}) {
       const resp = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -613,6 +703,52 @@
 
     function escapeHtml(str) {
       return String(str ?? "").replace(/[&<>"']/g, s => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[s]));
+    }
+
+    function formatDuration(min) {
+      const total = Math.max(0, Math.round(Number(min) || 0));
+      const h = Math.floor(total / 60);
+      const m = total % 60;
+      if (!h) return `${m}min`;
+      return m ? `${h}h ${m}m` : `${h}h`;
+    }
+
+    function getOpcSet() {
+      return new Set((getActiveScenario().disciplinas || [])
+        .filter(d => d.obrigatoria === false)
+        .map(d => d.codigo.toUpperCase()));
+    }
+
+    function cursoDisplay(codigo) {
+      if (!codigo) return "";
+      const c = (meta.cursos || []).find(x => String(x.codigo_curso).toUpperCase() === String(codigo).toUpperCase());
+      return c ? `${c.codigo_curso} — ${c.nome_curso}` : String(codigo);
+    }
+
+    function findCursoByQuery(raw) {
+      const q = String(raw || "").trim().toUpperCase();
+      if (!q) return null;
+      const cursos = meta.cursos || [];
+      return cursos.find(c => String(c.codigo_curso).toUpperCase() === q)
+        || cursos.find(c => `${String(c.codigo_curso).toUpperCase()} — ${String(c.nome_curso).toUpperCase()}` === q)
+        || cursos.find(c => String(c.nome_curso).toUpperCase() === q)
+        || null;
+    }
+
+    function deptoDisplay(id) {
+      const d = (meta.departamentos || []).find(x => String(x.id_depto) === String(id));
+      return d ? `${d.sigla} — ${d.nome}` : "";
+    }
+
+    function findDeptoByQuery(raw) {
+      const q = String(raw || "").trim().toUpperCase();
+      if (!q) return null;
+      const deptos = meta.departamentos || [];
+      return deptos.find(d => String(d.id_depto) === q)
+        || deptos.find(d => String(d.sigla).toUpperCase() === q)
+        || deptos.find(d => String(d.nome).toUpperCase() === q)
+        || deptos.find(d => `${String(d.sigla).toUpperCase()} — ${String(d.nome).toUpperCase()}` === q)
+        || null;
     }
 
     function getActiveScenario() {
@@ -692,15 +828,25 @@
 
     function buildColorMap(turmas) {
       const map = new Map();
-      const seen = [];
+      // Semeia na ordem salva do cenário: a cor não depende da aba, do filtro nem do combo exibido.
+      for (const item of getActiveScenario().disciplinas || []) {
+        colorForCode(String(item.codigo || "").toUpperCase());
+      }
       for (const t of turmas || []) {
         const cod = String(t.codigo_disciplina || "").toUpperCase();
-        if (!map.has(cod)) {
-          map.set(cod, COLORS[seen.length % COLORS.length]);
-          seen.push(cod);
-        }
+        if (!map.has(cod)) map.set(cod, colorForCode(cod));
       }
       return map;
+    }
+
+    // Cor fixa por código de disciplina: não muda ao trocar de aba, combo ou cenário.
+    function colorForCode(code) {
+      if (!COLOR_BY_CODE.has(code)) {
+        const used = new Set(COLOR_BY_CODE.values());
+        const livre = COLORS.find(c => !used.has(c));
+        COLOR_BY_CODE.set(code, livre || COLORS[COLOR_BY_CODE.size % COLORS.length]);
+      }
+      return COLOR_BY_CODE.get(code);
     }
 
     async function saveState() {
@@ -713,6 +859,7 @@
       renderScenarioBars();
       renderManual();
       if (lastCatalogRaw.length) renderCatalog(lastCatalogRaw);
+      renderComboRulesPanel();
     }
 
     function syncControlsFromState() {
@@ -722,7 +869,7 @@
 
       const pSel = document.getElementById("periodo-select");
       if (cen.ano && cen.semestre) pSel.value = `${cen.ano}-${cen.semestre}`;
-      document.getElementById("curso-select").value = cen.curso || "";
+      document.getElementById("curso-input").value = cursoDisplay(cen.curso);
 
       const pref = cen.preferencias || {};
       document.getElementById("sort-select").value = pref.ordenacao || "menos_janelas";
@@ -730,9 +877,11 @@
       document.getElementById("pref-vaga-curso").checked = !!pref.exigir_vaga_curso;
       const modoOpc = pref.modo_opcionais || "nenhuma";
       document.getElementById("modo-opc-select").value = modoOpc;
-      const qtdInput = document.getElementById("qtd-opc-input");
-      qtdInput.value = pref.qtd_opcionais ?? 1;
-      qtdInput.style.display = modoOpc === "exato" ? "inline-block" : "none";
+      document.getElementById("qtd-opc-input").value = pref.qtd_opcionais ?? 1;
+      document.getElementById("min-opc-input").value = pref.min_opcionais ?? 0;
+      document.getElementById("max-opc-input").value = pref.max_opcionais ?? "";
+      document.getElementById("max-horas-input").value = pref.max_horas_semana ?? "";
+      updateOpcInputsVisibility();
 
       // Garante turma_id padrão local para preview no Montador Manual
       for (const d of state.disciplinas_detalhes || []) {
@@ -751,6 +900,23 @@
       document.querySelectorAll('[data-sc-action="del"]').forEach(btn => {
         btn.disabled = names.length <= 1;
       });
+    }
+
+    function updateOpcInputsVisibility() {
+      const modo = document.getElementById("modo-opc-select").value;
+      document.getElementById("qtd-opc-input").style.display = modo === "exato" ? "inline-block" : "none";
+      const faixa = modo === "faixa" ? "inline-flex" : "none";
+      document.getElementById("wrap-min-opc").style.display = faixa;
+      document.getElementById("wrap-max-opc").style.display = faixa;
+    }
+
+    function scheduleSolve() {
+      clearTimeout(solveTimer);
+      solveTimer = setTimeout(() => {
+        runSolve().catch(err => {
+          document.getElementById("solve-summary").innerHTML = `<div class="alert"><b>Erro ao calcular:</b> ${escapeHtml(err.message)}</div>`;
+        });
+      }, 150);
     }
 
     async function handleScenarioAction(action) {
@@ -809,7 +975,7 @@
       meta = await api(`/api/meta${qs}`);
       const st = meta.stats || {};
       document.getElementById("db-stats").textContent =
-        `${st.departamentos || 0} deptos · ${st.turmas || 0} turmas · ${st.horarios || 0} horários`;
+        `${st.departamentos_com_turmas || 0} depto(s) no banco · ${st.turmas || 0} turmas · ${st.horarios || 0} horários`;
 
       const pSel = document.getElementById("periodo-select");
       pSel.innerHTML = "";
@@ -829,26 +995,47 @@
         pSel.value = `${cen.ano}-${cen.semestre}`;
       }
 
-      const dSel = document.getElementById("depto-select");
-      const prevDepto = dSel.value;
-      dSel.innerHTML = '<option value="">Todos os departamentos</option>';
-      for (const d of meta.departamentos) {
-        const opt = document.createElement("option");
-        opt.value = d.id_depto;
-        opt.textContent = `${d.sigla} — ${d.nome}`;
-        dSel.appendChild(opt);
-      }
-      dSel.value = prevDepto;
+      document.getElementById("curso-datalist").innerHTML = (meta.cursos || [])
+        .map(c => `<option value="${escapeHtml(`${c.codigo_curso} — ${c.nome_curso}`)}"></option>`)
+        .join("");
+      const cursoInput = document.getElementById("curso-input");
+      if (document.activeElement !== cursoInput) cursoInput.value = cursoDisplay(cen.curso);
 
-      const cSel = document.getElementById("curso-select");
-      cSel.innerHTML = '<option value="">Todos os cursos</option>';
-      for (const c of meta.cursos) {
-        const opt = document.createElement("option");
-        opt.value = c.codigo_curso;
-        opt.textContent = `${c.codigo_curso} — ${c.nome_curso}`;
-        cSel.appendChild(opt);
+      renderDeptoFilter();
+    }
+
+    function renderDeptoFilter() {
+      const deptos = meta.departamentos || [];
+      if (selectedDeptoId && !deptos.some(d => String(d.id_depto) === String(selectedDeptoId))) {
+        selectedDeptoId = "";
       }
-      cSel.value = cen.curso || "";
+      const chips = document.getElementById("depto-chips");
+      const input = document.getElementById("depto-search-input");
+      const useChips = deptos.length <= 12;
+
+      chips.style.display = useChips ? "flex" : "none";
+      input.style.display = useChips ? "none" : "inline-block";
+      document.getElementById("depto-datalist").innerHTML = deptos
+        .map(d => `<option value="${escapeHtml(`${d.sigla} — ${d.nome}`)}"></option>`)
+        .join("");
+
+      if (!useChips) {
+        if (document.activeElement !== input) input.value = deptoDisplay(selectedDeptoId);
+        chips.innerHTML = "";
+        return;
+      }
+      const chip = (id, label) => `<button class="sm depto-chip${String(id) === String(selectedDeptoId) ? " active" : ""}" data-depto="${escapeHtml(id)}">${escapeHtml(label)}</button>`;
+      chips.innerHTML = [
+        chip("", "Todos"),
+        ...deptos.map(d => chip(d.id_depto, `${d.sigla} (${d.total_turmas ?? 0})`)),
+      ].join("");
+      chips.querySelectorAll("[data-depto]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          selectedDeptoId = btn.dataset.depto;
+          renderDeptoFilter();
+          loadCatalog();
+        });
+      });
     }
 
     async function loadCatalog() {
@@ -856,8 +1043,7 @@
       const params = new URLSearchParams();
       if (cen.ano) params.set("ano", cen.ano);
       if (cen.semestre) params.set("semestre", cen.semestre);
-      const idDepto = document.getElementById("depto-select").value;
-      if (idDepto) params.set("id_depto", idDepto);
+      if (selectedDeptoId) params.set("id_depto", selectedDeptoId);
       const q = document.getElementById("search-input").value.trim();
       if (q) params.set("q", q);
       if (cen.curso) params.set("curso", cen.curso);
@@ -868,16 +1054,53 @@
       renderCatalog(lastCatalogRaw);
     }
 
+    function collectBusyIntervals() {
+      const cen = getActiveScenario();
+      const intervals = [];
+      for (const b of cen.bloqueios || []) {
+        intervals.push({ dia: b.dia_numerico, start: toMin(b.hora_inicio), end: toMin(b.hora_fim) });
+      }
+      for (const d of state.disciplinas_detalhes || []) {
+        const item = findDiscItem(d.codigo);
+        if (!item || item.ativa === false || item.obrigatoria === false) continue;
+        const turma = (d.turmas || []).find(x => x.id_turma === item.turma_id) || (d.turmas || [])[0];
+        for (const h of (turma && turma.horarios) || []) {
+          intervals.push({ dia: h.dia_numerico, start: toMin(h.hora_inicio), end: toMin(h.hora_fim) });
+        }
+      }
+      return intervals;
+    }
+
+    // Situação vazia ou "ABERTA" = turma aberta; qualquer outra situação fica de fora do filtro.
+    function isTurmaAberta(turma) {
+      return !turma.situacao || /ABERTA/i.test(String(turma.situacao));
+    }
+
+    function hasOpenCompatibleTurma(d, busy) {
+      return (d.turmas || []).some(t => isTurmaAberta(t) && (t.horarios || []).every(h => {
+        const s = toMin(h.hora_inicio);
+        const e = toMin(h.hora_fim);
+        return busy.every(iv => iv.dia !== h.dia_numerico || e <= iv.start || s >= iv.end);
+      }));
+    }
+
     function renderCatalog(rawDisciplinas) {
       const box = document.getElementById("catalog-container");
       const hideEad = document.getElementById("hide-ead-check").checked;
       const hidePos = document.getElementById("hide-pos-check").checked;
+      const onlyCompat = document.getElementById("only-compat-check").checked;
+      const busy = onlyCompat ? collectBusyIntervals() : [];
       const cen = getActiveScenario();
 
       const disciplinas = rawDisciplinas.filter(d => {
         const cod = String(d.codigo || "").toUpperCase();
         if (hideEad && cod.startsWith("EAD")) return false;
         if (hidePos && /^\d+$/.test(cod)) return false;
+        if (onlyCompat) {
+          const chosen = findDiscItem(d.codigo);
+          const isChosenObrig = chosen && chosen.obrigatoria !== false;
+          if (!isChosenObrig && !hasOpenCompatibleTurma(d, busy)) return false;
+        }
         return true;
       });
 
@@ -1022,7 +1245,7 @@
       el.innerHTML = `<div class="no-schedule-strip"><h4>Sem horário fixo (${semHor.length})</h4><div class="no-schedule-list">${chips}</div></div>`;
     }
 
-    function renderTimetable(containerId, turmas, bloqueios) {
+    function renderTimetable(containerId, turmas, bloqueios, opcSet) {
       const container = document.getElementById(containerId);
       const colorMap = buildColorMap(turmas);
       const cen = getActiveScenario();
@@ -1061,6 +1284,7 @@
             docenteShort: shortDocente(t.docentes),
             tooltip: `${t.codigo_disciplina}-${t.turma} — ${t.nome_disciplina}\nHorário: ${DAYS[h.dia_numerico - 1]} ${horarioStr}\nSala: ${h.dependencia || "N/A"}\nDocente(s): ${docsFull}${vagaTxt}`,
             color: colorMap.get(String(t.codigo_disciplina || "").toUpperCase()) || COLORS[0],
+            isOpc: opcSet instanceof Set && opcSet.has(String(t.codigo_disciplina || "").toUpperCase()),
             rawTurma: t,
           });
         }
@@ -1107,7 +1331,7 @@
           const totalCols = item.totalCols || 1;
           const leftCss = `calc(${(col / totalCols) * 100}% + 2px)`;
           const widthCss = `calc(${(1 / totalCols) * 100}% - 4px)`;
-          const cls = `tt-block${item.conflict ? " conflict" : ""}`;
+          const cls = `tt-block${item.conflict ? " conflict" : ""}${item.isOpc ? " is-opc" : ""}`;
           const style = `top:${top}px;height:${height}px;left:${leftCss};width:${widthCss};background:${item.color};`;
           const depTxt = item.dependencia ? ` · ${item.dependencia}` : "";
           return `<div class="${cls}" style="${style}" data-blk-idx="${idx}" title="${escapeHtml(item.tooltip)}">
@@ -1145,6 +1369,13 @@
         if (t) selected.push(t);
       }
       return selected;
+    }
+
+    function getManualVisibleTurmas() {
+      const selected = getManualSelectedTurmas();
+      if (!document.getElementById("hide-opc-manual").checked) return selected;
+      const opcSet = getOpcSet();
+      return selected.filter(t => !opcSet.has(String(t.codigo_disciplina || "").toUpperCase()));
     }
 
     function renderManual() {
@@ -1268,9 +1499,10 @@
       }
 
       const selectedTurmas = getManualSelectedTurmas();
+      const gridTurmas = getManualVisibleTurmas();
       document.getElementById("manual-metrics").textContent = computeGridSummary(selectedTurmas);
-      const conflicts = renderTimetable("manual-grid", selectedTurmas, bloqs);
-      renderNoScheduleStrip("manual-no-schedule", selectedTurmas);
+      const conflicts = renderTimetable("manual-grid", gridTurmas, bloqs, getOpcSet());
+      renderNoScheduleStrip("manual-no-schedule", gridTurmas);
       const confBox = document.getElementById("manual-conflicts");
       confBox.innerHTML = conflicts.length
         ? `<div class="alert"><b>Conflitos detectados:</b><br>${conflicts.map(escapeHtml).join("<br>")}</div>`
@@ -1329,19 +1561,253 @@
       URL.revokeObjectURL(url);
     }
 
+    function fitCanvasText(ctx, text, maxWidth) {
+      let s = String(text ?? "");
+      if (ctx.measureText(s).width <= maxWidth) return s;
+      while (s.length > 1 && ctx.measureText(`${s}…`).width > maxWidth) s = s.slice(0, -1);
+      return `${s}…`;
+    }
+
+    function exportTimetablePng(turmas, bloqueios, title) {
+      if (!turmas || !turmas.length) {
+        alert("Nenhuma turma ativa para exportar.");
+        return;
+      }
+      const W = 1400, H = 920;
+      const padL = 72, padR = 24, padT = 96, padB = 24;
+      const gridW = W - padL - padR;
+      const gridH = H - padT - padB;
+      const dayW = gridW / 6;
+      const pxPerMin = gridH / (END_MIN - START_MIN);
+      const font = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+      const canvas = document.createElement("canvas");
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext("2d");
+      const colorMap = buildColorMap(turmas);
+      const cen = getActiveScenario();
+
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(0, 0, W, H);
+      ctx.textBaseline = "alphabetic";
+      ctx.fillStyle = "#f1f5f9";
+      ctx.font = `700 22px ${font}`;
+      ctx.fillText(title, 24, 34);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = `500 12px ${font}`;
+      ctx.fillText(`${state.cenario_ativo}${cen.ano ? ` · ${cen.ano}/${cen.semestre}` : ""}${cen.curso ? ` · Curso ${cen.curso}` : ""}`, 24, 56);
+
+      ctx.textAlign = "center";
+      ctx.font = `600 14px ${font}`;
+      ctx.fillStyle = "#38bdf8";
+      for (let d = 0; d < 6; d++) ctx.fillText(DAYS_SHORT[d], padL + d * dayW + dayW / 2, padT - 18);
+      ctx.textAlign = "left";
+
+      for (let h = 7; h <= 23; h++) {
+        const y = padT + (h * 60 - START_MIN) * pxPerMin;
+        ctx.strokeStyle = "rgba(51, 65, 85, 0.8)";
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + gridW, y);
+        ctx.stroke();
+        if (h < 23) {
+          ctx.fillStyle = "#94a3b8";
+          ctx.font = `500 11px ${font}`;
+          ctx.textAlign = "right";
+          ctx.fillText(`${String(h).padStart(2, "0")}:00`, padL - 10, y + 4);
+          ctx.textAlign = "left";
+        }
+      }
+      ctx.strokeStyle = "rgba(51, 65, 85, 0.8)";
+      for (let d = 0; d <= 6; d++) {
+        const x = padL + d * dayW;
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + gridH);
+        ctx.stroke();
+      }
+
+      const byDay = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [] };
+      for (const b of bloqueios || []) {
+        byDay[b.dia_numerico]?.push({
+          type: "bloqueio",
+          start: toMin(b.hora_inicio),
+          end: toMin(b.hora_fim),
+          title: b.label || "Bloqueio",
+          sub: `${b.hora_inicio}-${b.hora_fim}`,
+        });
+      }
+      for (const t of turmas) {
+        for (const h of t.horarios || []) {
+          byDay[h.dia_numerico]?.push({
+            type: "turma",
+            start: toMin(h.hora_inicio),
+            end: toMin(h.hora_fim),
+            title: `${t.codigo_disciplina}-${t.turma}`,
+            nome: t.nome_disciplina || t.codigo_disciplina,
+            horario: `${h.hora_inicio.slice(0, 5)}-${h.hora_fim.slice(0, 5)}`,
+            docente: shortDocente(t.docentes),
+            color: colorMap.get(String(t.codigo_disciplina || "").toUpperCase()) || COLORS[0],
+          });
+        }
+      }
+
+      for (const day of [1, 2, 3, 4, 5, 6]) {
+        const list = byDay[day];
+        layoutDayColumns(list.filter(x => x.type === "turma"));
+        const dayX = padL + (day - 1) * dayW;
+        for (const item of list) {
+          const s = Math.max(START_MIN, item.start);
+          const e = Math.min(END_MIN, item.end);
+          const y = padT + (s - START_MIN) * pxPerMin;
+          const hPx = Math.max(22, (e - s) * pxPerMin);
+          if (item.type === "bloqueio") {
+            const x = dayX + 2;
+            const w = dayW - 4;
+            ctx.fillStyle = "rgba(148, 163, 184, 0.18)";
+            ctx.fillRect(x, y, w, hPx);
+            ctx.strokeStyle = "rgba(148, 163, 184, 0.7)";
+            ctx.setLineDash([5, 4]);
+            ctx.strokeRect(x, y, w, hPx);
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#cbd5e1";
+            ctx.font = `600 11px ${font}`;
+            ctx.fillText(fitCanvasText(ctx, item.title, w - 10), x + 5, y + 15);
+            if (hPx >= 28) {
+              ctx.font = `500 10px ${font}`;
+              ctx.fillText(fitCanvasText(ctx, item.sub, w - 10), x + 5, y + 28);
+            }
+            continue;
+          }
+          const totalCols = item.totalCols || 1;
+          const x = dayX + 2 + ((item.col || 0) / totalCols) * (dayW - 4);
+          const w = (dayW - 4) / totalCols - 3;
+          ctx.fillStyle = item.color;
+          ctx.fillRect(x, y, w, hPx);
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+          ctx.strokeRect(x, y, w, hPx);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x + 3, y + 2, w - 6, hPx - 4);
+          ctx.clip();
+          let ty = y + 15;
+          ctx.fillStyle = "#fff";
+          ctx.font = `700 12px ${font}`;
+          ctx.fillText(fitCanvasText(ctx, item.title, w - 10), x + 5, ty);
+          ty += 13;
+          if (ty <= y + hPx - 2) {
+            ctx.font = `500 10.5px ${font}`;
+            ctx.fillText(fitCanvasText(ctx, item.nome, w - 10), x + 5, ty);
+            ty += 12;
+          }
+          if (ty <= y + hPx - 2) {
+            ctx.font = `500 10px ${font}`;
+            ctx.fillText(fitCanvasText(ctx, item.horario, w - 10), x + 5, ty);
+            ty += 11;
+          }
+          if (ty <= y + hPx - 2) {
+            ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
+            ctx.fillText(fitCanvasText(ctx, item.docente, w - 10), x + 5, ty);
+          }
+          ctx.restore();
+        }
+      }
+
+      const slug = String(title).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "grade";
+      const fileName = slug.startsWith("grade-") ? `${slug}.png` : `grade-${slug}.png`;
+      canvas.toBlob(blob => {
+        if (!blob) {
+          alert("Não foi possível gerar o PNG.");
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, "image/png");
+    }
+
     async function runSolve() {
       const cen = getActiveScenario();
+      const modoOpc = document.getElementById("modo-opc-select").value;
+      const maxOpc = document.getElementById("max-opc-input").value;
+      const maxHoras = document.getElementById("max-horas-input").value;
       cen.preferencias = {
         apenas_abertas: document.getElementById("pref-abertas").checked,
         exigir_vaga_curso: document.getElementById("pref-vaga-curso").checked,
         ordenacao: document.getElementById("sort-select").value,
-        modo_opcionais: document.getElementById("modo-opc-select").value,
+        modo_opcionais: modoOpc,
         qtd_opcionais: Number(document.getElementById("qtd-opc-input").value || 0),
+        min_opcionais: modoOpc === "faixa" ? Number(document.getElementById("min-opc-input").value || 0) : 0,
+        max_opcionais: modoOpc === "faixa" && maxOpc !== "" ? Number(maxOpc) : null,
+        max_horas_semana: maxHoras !== "" ? Number(maxHoras) : null,
       };
       await saveState();
       lastSolve = await api("/api/combinacoes", { method: "POST", body: JSON.stringify({}) });
       activeComboIdx = 0;
       renderSolve();
+    }
+
+    function renderComboRulesPanel() {
+      const panel = document.getElementById("combo-rules-panel");
+      const cen = getActiveScenario();
+      const ativas = (cen.disciplinas || []).filter(d => d.ativa !== false);
+      if (!ativas.length) {
+        panel.innerHTML = '<div class="muted">Nenhuma disciplina ativa neste cenário. Escolha matérias na aba Catálogo.</div>';
+        return;
+      }
+      const detalhes = state.disciplinas_detalhes || [];
+      panel.innerHTML = `<div class="rules-head"><b>Regras rápidas</b><span class="muted">Obrig./Opc. e turma fixa por disciplina — recálculo automático</span></div>` +
+        ativas.map(item => {
+          const d = detalhes.find(x => String(x.codigo).toUpperCase() === String(item.codigo).toUpperCase());
+          const isObrig = item.obrigatoria !== false;
+          const turmas = (d && d.turmas) || [];
+          const opts = [
+            '<option value="">Qualquer turma</option>',
+            ...turmas.map(t => {
+              const locked = item.travada && item.turma_id != null && String(t.id_turma) === String(item.turma_id);
+              return `<option value="${escapeHtml(t.id_turma)}"${locked ? " selected" : ""}>🔒 Turma ${escapeHtml(t.turma)} · ${escapeHtml(summarizeHorarios(t.horarios))} · ${escapeHtml(shortDocente(t.docentes))}</option>`;
+            }),
+          ].join("");
+          return `<div class="rule-row">
+            <div class="rule-name">
+              <span class="code">${escapeHtml(item.codigo)}</span>
+              <span class="rule-nome" title="${escapeHtml(d ? d.nome : "")}">${escapeHtml(d ? d.nome : "")}</span>
+            </div>
+            <button class="sm ${isObrig ? "obrig-pill" : "opt-pill"}" data-rule-obrig="${escapeHtml(item.codigo)}">${isObrig ? "Obrig." : "Opc."}</button>
+            <select data-rule-turma="${escapeHtml(item.codigo)}"${turmas.length ? "" : " disabled"}>${opts}</select>
+          </div>`;
+        }).join("");
+
+      panel.querySelectorAll("[data-rule-obrig]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const item = findDiscItem(btn.dataset.ruleObrig);
+          if (!item) return;
+          item.obrigatoria = item.obrigatoria === false;
+          lastSolve = null;
+          await saveState();
+          scheduleSolve();
+        });
+      });
+      panel.querySelectorAll("[data-rule-turma]").forEach(sel => {
+        sel.addEventListener("change", async () => {
+          const item = findDiscItem(sel.dataset.ruleTurma);
+          if (!item) return;
+          if (sel.value) {
+            item.travada = true;
+            item.turma_id = Number(sel.value);
+          } else {
+            item.travada = false;
+          }
+          lastSolve = null;
+          await saveState();
+          scheduleSolve();
+        });
+      });
     }
 
     function renderSolve() {
@@ -1370,7 +1836,7 @@
         return;
       }
 
-      const opcSet = new Set((cen.disciplinas || []).filter(d => d.obrigatoria === false).map(d => d.codigo.toUpperCase()));
+      const opcSet = getOpcSet();
       const trunc = lastSolve.contagem_truncada ? " (limite atingido)" : "";
       sum.innerHTML = `<div class="alert info"><b>${lastSolve.total_combinacoes}</b> combinação(ões) válida(s)${trunc}. Exibindo top ${lastSolve.combinacoes.length}.</div>`;
       list.innerHTML = "";
@@ -1390,7 +1856,7 @@
             <button class="sm" data-apply="${idx}">Aplicar no Montador</button>
           </div>
           <div class="muted">
-            ${m.dias_ativos} dia(s) · ${m.janelas_minutos} min janela · ${m.hora_mais_cedo || "--"}–${m.hora_mais_tarde || "--"}${vagaStr}
+            ${m.dias_ativos} dia(s) · ${formatDuration(m.janelas_minutos)} de janela · ${m.carga_horaria_horas}h/sem · ${m.hora_mais_cedo || "--"}–${m.hora_mais_tarde || "--"}${vagaStr}
           </div>
           <div>${turmasPills}</div>
         `;
@@ -1420,7 +1886,7 @@
       const current = lastSolve.combinacoes[activeComboIdx];
       const currTurmas = current ? current.turmas : [];
       document.getElementById("combo-metrics").textContent = computeGridSummary(currTurmas);
-      renderTimetable("combo-grid", currTurmas, cen.bloqueios);
+      renderTimetable("combo-grid", currTurmas, cen.bloqueios, opcSet);
       renderNoScheduleStrip("combo-no-schedule", currTurmas);
     }
 
@@ -1431,6 +1897,7 @@
       document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === `tab-${tabName}`));
       if (tabName === "manual") renderManual();
       if (tabName === "combinacoes") {
+        renderComboRulesPanel();
         const cen = getActiveScenario();
         if (!lastSolve && (cen.disciplinas || []).length) runSolve();
       }
@@ -1491,19 +1958,47 @@
         await loadCatalog();
       });
 
-      document.getElementById("curso-select").addEventListener("change", async (e) => {
+      document.getElementById("curso-input").addEventListener("change", async (e) => {
         const cen = getActiveScenario();
-        cen.curso = e.target.value;
+        const curso = findCursoByQuery(e.target.value);
+        if (!curso) {
+          e.target.value = cursoDisplay(cen.curso);
+          return;
+        }
+        const codigo = String(curso.codigo_curso);
+        e.target.value = cursoDisplay(codigo);
+        if (cen.curso === codigo) return;
+        cen.curso = codigo;
+        lastSolve = null;
+        await saveState();
+        await loadCatalog();
+      });
+      document.getElementById("btn-clear-curso").addEventListener("click", async () => {
+        const cen = getActiveScenario();
+        document.getElementById("curso-input").value = "";
+        if (!cen.curso) return;
+        cen.curso = "";
         lastSolve = null;
         await saveState();
         await loadCatalog();
       });
 
       document.getElementById("btn-reload-catalog").addEventListener("click", loadCatalog);
-      document.getElementById("depto-select").addEventListener("change", loadCatalog);
+      document.getElementById("depto-search-input").addEventListener("change", (e) => {
+        const d = findDeptoByQuery(e.target.value);
+        if (!d) {
+          e.target.value = deptoDisplay(selectedDeptoId);
+          return;
+        }
+        selectedDeptoId = String(d.id_depto);
+        e.target.value = deptoDisplay(selectedDeptoId);
+        loadCatalog();
+      });
       document.getElementById("only-course-check").addEventListener("change", loadCatalog);
+      document.getElementById("only-compat-check").addEventListener("change", () => renderCatalog(lastCatalogRaw));
       document.getElementById("hide-ead-check").addEventListener("change", () => renderCatalog(lastCatalogRaw));
       document.getElementById("hide-pos-check").addEventListener("change", () => renderCatalog(lastCatalogRaw));
+      document.getElementById("hide-opc-manual").addEventListener("change", renderManual);
       document.getElementById("search-input").addEventListener("keydown", (e) => {
         if (e.key === "Enter") loadCatalog();
       });
@@ -1530,12 +2025,24 @@
         await saveState();
       });
 
-      document.getElementById("modo-opc-select").addEventListener("change", (e) => {
-        document.getElementById("qtd-opc-input").style.display = e.target.value === "exato" ? "inline-block" : "none";
+      document.getElementById("modo-opc-select").addEventListener("change", () => {
+        updateOpcInputsVisibility();
+        scheduleSolve();
       });
-      document.getElementById("btn-solve").addEventListener("click", runSolve);
+      ["sort-select", "qtd-opc-input", "min-opc-input", "max-opc-input", "max-horas-input", "pref-abertas", "pref-vaga-curso"].forEach(id => {
+        document.getElementById(id).addEventListener("change", scheduleSolve);
+      });
+      document.getElementById("btn-solve").addEventListener("click", () => {
+        clearTimeout(solveTimer);
+        runSolve().catch(err => {
+          document.getElementById("solve-summary").innerHTML = `<div class="alert"><b>Erro ao calcular:</b> ${escapeHtml(err.message)}</div>`;
+        });
+      });
 
       document.getElementById("btn-copy-manual").addEventListener("click", (e) => copyEnrollmentSummary(getManualSelectedTurmas(), e.target));
+      document.getElementById("btn-png-manual").addEventListener("click", () => {
+        exportTimetablePng(getManualVisibleTurmas(), getActiveScenario().bloqueios, `Grade ${state.cenario_ativo}`);
+      });
       document.getElementById("btn-ics-manual").addEventListener("click", () => exportIcs(getManualSelectedTurmas()));
       document.getElementById("btn-copy-combo").addEventListener("click", (e) => {
         const curr = lastSolve && lastSolve.combinacoes[activeComboIdx];
@@ -1545,9 +2052,15 @@
         const curr = lastSolve && lastSolve.combinacoes[activeComboIdx];
         exportIcs(curr ? curr.turmas : []);
       });
+      document.getElementById("btn-png-combo").addEventListener("click", () => {
+        const cen = getActiveScenario();
+        const curr = lastSolve && lastSolve.combinacoes[activeComboIdx];
+        exportTimetablePng(curr ? curr.turmas : [], cen.bloqueios, `Grade ${state.cenario_ativo}`);
+      });
 
       await loadCatalog();
       renderManual();
+      renderComboRulesPanel();
     }
 
     init().catch(err => {

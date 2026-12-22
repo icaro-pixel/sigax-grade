@@ -71,11 +71,15 @@ class SigaExtractor:
         if progress_cb:
             progress_cb(f"[{sigla}] Buscando disciplinas {ano}/{semestre}...")
 
-        disciplinas = self.client.api_get(
+        disciplinas_raw = self.client.api_get(
             "/academico/disciplina/planodepartamental",
             params={"idDepto": id_depto, "ano": ano, "semestre": semestre},
         )
-        if not isinstance(disciplinas, list):
+        if isinstance(disciplinas_raw, list):
+            disciplinas = disciplinas_raw
+        elif isinstance(disciplinas_raw, dict) and isinstance(disciplinas_raw.get("content"), list):
+            disciplinas = disciplinas_raw["content"]
+        else:
             disciplinas = []
 
         report.disciplinas_count = len(disciplinas)
@@ -103,6 +107,8 @@ class SigaExtractor:
                 report.erros.append(f"{cod_disc}: falha ao listar turmas ({exc})")
                 continue
 
+            if isinstance(turmas, dict) and isinstance(turmas.get("content"), list):
+                turmas = turmas["content"]
             if not isinstance(turmas, list):
                 continue
 

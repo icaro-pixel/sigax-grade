@@ -15,12 +15,30 @@ DIAS_NOMES = {
 }
 
 
+DIAS_CURTOS = {
+    1: "Seg",
+    2: "Ter",
+    3: "Qua",
+    4: "Qui",
+    5: "Sex",
+    6: "Sáb",
+}
+
+
 def parse_time_minutes(hhmm: str) -> int:
-    """Converte 'HH:MM' em minutos desde 00:00."""
-    parts = hhmm.strip().split(":")
-    if len(parts) != 2:
+    """Converte 'HH:MM' (ou 'HH:MM:SS') em minutos desde 00:00."""
+    parts = str(hhmm).strip().split(":")
+    if len(parts) not in (2, 3):
         raise ValueError(f"Horário inválido: {hhmm!r}")
-    return int(parts[0]) * 60 + int(parts[1])
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+        second = int(parts[2]) if len(parts) == 3 else 0
+    except ValueError as exc:
+        raise ValueError(f"Horário inválido: {hhmm!r}") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        raise ValueError(f"Horário inválido: {hhmm!r}")
+    return hour * 60 + minute
 
 
 def format_minutes_hhmm(minutes: int) -> str:
@@ -30,12 +48,42 @@ def format_minutes_hhmm(minutes: int) -> str:
 def _extract_intervals(horarios: list[dict[str, Any]]) -> list[tuple[int, int, int]]:
     intervals: list[tuple[int, int, int]] = []
     for h in horarios:
-        dia = int(h["dia_numerico"])
-        inicio = parse_time_minutes(h["hora_inicio"])
-        fim = parse_time_minutes(h["hora_fim"])
+        raw_dia = h.get("dia_numerico")
+        if raw_dia is None or isinstance(raw_dia, bool):
+            continue
+        try:
+            dia = int(raw_dia)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= dia <= 6):
+            continue
+        ini_raw = str(h.get("hora_inicio") or "").strip()
+        fim_raw = str(h.get("hora_fim") or "").strip()
+        if not ini_raw or not fim_raw:
+            continue
+        try:
+            inicio = parse_time_minutes(ini_raw)
+            fim = parse_time_minutes(fim_raw)
+        except ValueError:
+            continue
         if fim > inicio:
             intervals.append((dia, inicio, fim))
     return intervals
+
+
+def _merge_day_slots(slots: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Mescla intervalos sobrepostos de um dia para evitar contagem dupla em métricas."""
+    if not slots:
+        return []
+    ordered = sorted(slots)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for ini, fim in ordered[1:]:
+        prev_ini, prev_fim = merged[-1]
+        if ini <= prev_fim:
+            merged[-1] = (prev_ini, max(prev_fim, fim))
+        else:
+            merged.append((ini, fim))
+    return merged
 
 
 def intervals_overlap(a: tuple[int, int, int], b: tuple[int, int, int]) -> bool:
@@ -101,21 +149,30 @@ def _calcular_metricas(
     janelas = 0
     min_ini: int | None = None
     max_fim: int | None = None
-    for slots in por_dia.values():
-        slots.sort()
-        min_ini = slots[0][0] if min_ini is None else min(min_ini, slots[0][0])
-        max_fim = slots[-1][1] if max_fim is None else max(max_fim, slots[-1][1])
-        for prev, curr in zip(slots, slots[1:], strict=False):
+    carga_minutos = 0
+    carga_por_dia: dict[int, int] = {d: 0 for d in range(1, 7)}
+    for dia, raw_slots in por_dia.items():
+        merged = _merge_day_slots(raw_slots)
+        min_ini = merged[0][0] if min_ini is None else min(min_ini, merged[0][0])
+        max_fim = merged[-1][1] if max_fim is None else max(max_fim, merged[-1][1])
+        dia_min = sum(fim - ini for ini, fim in merged)
+        carga_por_dia[dia] = dia_min
+        carga_minutos += dia_min
+        for prev, curr in zip(merged, merged[1:], strict=False):
             if curr[0] > prev[1]:
                 janelas += curr[0] - prev[1]
 
-    carga_minutos = sum(fim - ini for slots in por_dia.values() for ini, fim in slots)
+    dias_livres = [d for d in range(1, 7) if d not in por_dia]
+    dias_uteis_livres = [d for d in range(1, 6) if d not in por_dia]
 
     return {
         "dias_ativos": len(por_dia),
+        "dias_livres": dias_livres,
+        "dias_uteis_livres": dias_uteis_livres,
         "janelas_minutos": janelas,
         "carga_horaria_minutos": carga_minutos,
         "carga_horaria_horas": round(carga_minutos / 60, 2),
+        "carga_por_dia": carga_por_dia,
         "hora_mais_cedo": format_minutes_hhmm(min_ini) if min_ini is not None else None,
         "hora_mais_tarde": format_minutes_hhmm(max_fim) if max_fim is not None else None,
         "vagas_curso_livres": vagas_curso_livres,
@@ -123,6 +180,168 @@ def _calcular_metricas(
         "vagas_curso_total": vagas_curso_livres,
         "turmas_sem_horario": sem_horario,
         "opcionais_incluidas": opcionais_incluidas,
+    }
+
+
+def analisar_grade(
+    turmas: list[dict[str, Any]],
+    *,
+    bloqueios: list[dict[str, Any]] | None = None,
+    codigo_curso: str | None = None,
+    alertas_extras: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Gera estatísticas detalhadas, distribuição por dia, janelas e alertas da grade."""
+    metricas = _calcular_metricas(turmas, codigo_curso)
+    por_dia_blocos: dict[int, list[dict[str, Any]]] = {d: [] for d in range(1, 7)}
+    for t in turmas:
+        cod = str(t.get("codigo_disciplina") or "").strip().upper()
+        turma_cod = str(t.get("turma") or "").strip()
+        label = f"{cod}-{turma_cod}" if turma_cod else cod
+        for dia, ini, fim in _extract_intervals(t.get("horarios") or []):
+            por_dia_blocos[dia].append(
+                {"tipo": "turma", "label": label, "codigo": cod, "ini": ini, "fim": fim}
+            )
+    for b in bloqueios or []:
+        for dia, ini, fim in _extract_intervals([b]):
+            por_dia_blocos[dia].append(
+                {
+                    "tipo": "bloqueio",
+                    "label": str(b.get("label") or "Bloqueio").strip(),
+                    "codigo": "",
+                    "ini": ini,
+                    "fim": fim,
+                }
+            )
+
+    conflitos: list[dict[str, Any]] = []
+    janelas_detalhes: list[dict[str, Any]] = []
+    carga_por_dia: list[dict[str, Any]] = []
+    alertas: list[dict[str, Any]] = []
+
+    for dia in range(1, 7):
+        blocos = por_dia_blocos[dia]
+        for i in range(len(blocos)):
+            for j in range(i + 1, len(blocos)):
+                a, b = blocos[i], blocos[j]
+                if a["tipo"] == "bloqueio" and b["tipo"] == "bloqueio":
+                    continue
+                if a["ini"] < b["fim"] and b["ini"] < a["fim"]:
+                    ov_ini = format_minutes_hhmm(max(a["ini"], b["ini"]))
+                    ov_fim = format_minutes_hhmm(min(a["fim"], b["fim"]))
+                    tipo = "bloqueio" if "bloqueio" in (a["tipo"], b["tipo"]) else "turma"
+                    msg = (
+                        f"{DIAS_NOMES[dia]} ({ov_ini}–{ov_fim}): "
+                        f"{a['label']} conflita com {b['label']}."
+                    )
+                    conflitos.append(
+                        {
+                            "dia_numerico": dia,
+                            "dia": DIAS_NOMES[dia],
+                            "tipo": tipo,
+                            "item_a": a["label"],
+                            "item_b": b["label"],
+                            "inicio": ov_ini,
+                            "fim": ov_fim,
+                            "mensagem": msg,
+                        }
+                    )
+                    alertas.append(
+                        {
+                            "nivel": "error",
+                            "tipo": "conflito",
+                            "codigo": a["codigo"],
+                            "mensagem": msg,
+                        }
+                    )
+
+        turma_slots = [(x["ini"], x["fim"]) for x in blocos if x["tipo"] == "turma"]
+        merged = _merge_day_slots(turma_slots)
+        dia_min = sum(fim - ini for ini, fim in merged)
+        for prev, curr in zip(merged, merged[1:], strict=False):
+            gap = curr[0] - prev[1]
+            if gap > 0:
+                janelas_detalhes.append(
+                    {
+                        "dia_numerico": dia,
+                        "dia": DIAS_NOMES[dia],
+                        "dia_curto": DIAS_CURTOS[dia],
+                        "inicio": format_minutes_hhmm(prev[1]),
+                        "fim": format_minutes_hhmm(curr[0]),
+                        "minutos": gap,
+                    }
+                )
+                if gap >= 180:
+                    alertas.append(
+                        {
+                            "nivel": "warn",
+                            "tipo": "janela_longa",
+                            "codigo": "",
+                            "mensagem": (
+                                f"Janela longa na {DIAS_NOMES[dia]}: {gap // 60}h"
+                                f"{f' {gap % 60}min' if gap % 60 else ''} "
+                                f"({format_minutes_hhmm(prev[1])}–{format_minutes_hhmm(curr[0])})."
+                            ),
+                        }
+                    )
+        if dia_min > 480:
+            alertas.append(
+                {
+                    "nivel": "warn",
+                    "tipo": "dia_pesado",
+                    "codigo": "",
+                    "mensagem": (
+                        f"Dia sobrecarregado ({DIAS_NOMES[dia]}): "
+                        f"{round(dia_min / 60, 1)}h de aula."
+                    ),
+                }
+            )
+        carga_por_dia.append(
+            {
+                "dia_numerico": dia,
+                "dia": DIAS_NOMES[dia],
+                "dia_curto": DIAS_CURTOS[dia],
+                "minutos": dia_min,
+                "horas": round(dia_min / 60, 2),
+                "aulas": len(turma_slots),
+                "inicio": format_minutes_hhmm(merged[0][0]) if merged else None,
+                "fim": format_minutes_hhmm(merged[-1][1]) if merged else None,
+            }
+        )
+
+    if metricas["carga_horaria_horas"] > 26:
+        alertas.append(
+            {
+                "nivel": "warn",
+                "tipo": "carga_alta",
+                "codigo": "",
+                "mensagem": (
+                    f"Carga semanal alta ({metricas['carga_horaria_horas']}h/sem). "
+                    "Verifique o limite de créditos do seu curso."
+                ),
+            }
+        )
+
+    if alertas_extras:
+        alertas.extend(alertas_extras)
+
+    return {
+        "total_disciplinas": len(turmas),
+        "carga_horaria_minutos": metricas["carga_horaria_minutos"],
+        "carga_horaria_horas": metricas["carga_horaria_horas"],
+        "creditos_estimados": round(metricas["carga_horaria_horas"], 1),
+        "dias_ativos": metricas["dias_ativos"],
+        "dias_livres": [DIAS_NOMES[d] for d in metricas["dias_livres"]],
+        "dias_uteis_livres": [DIAS_NOMES[d] for d in metricas["dias_uteis_livres"]],
+        "janelas_minutos": metricas["janelas_minutos"],
+        "janelas_detalhes": janelas_detalhes,
+        "carga_por_dia": carga_por_dia,
+        "hora_mais_cedo": metricas["hora_mais_cedo"],
+        "hora_mais_tarde": metricas["hora_mais_tarde"],
+        "vagas_curso_livres": metricas["vagas_curso_livres"],
+        "vagas_curso_ofer": metricas["vagas_curso_ofer"],
+        "turmas_sem_horario": metricas["turmas_sem_horario"],
+        "conflitos": conflitos,
+        "alertas": alertas,
     }
 
 
@@ -408,6 +627,8 @@ def solve_grades(
             "diagnostico": _diagnosticar(obrigatorias, candidatas, motivos_vazia_obrig, compat),
         }
 
+    max_retornadas = max(1, int(max_retornadas))
+    max_contagem = max(1, int(max_contagem))
     ordem_index = {d["codigo"].upper(): idx for idx, d in enumerate(ativas)}
     max_armazenadas = max(max_retornadas * 4, 2000)
     minutos_by_id = {
@@ -490,13 +711,17 @@ def solve_grades(
         return total_local, trunc_local, sols_local
 
     def _solve_subsets(
-        obrig_cods: list[str], opc_subsets: list[tuple[str, ...]]
+        obrig_cods: list[str],
+        opc_subsets: list[tuple[str, ...]],
+        *,
+        budget: int | None = None,
     ) -> tuple[int, bool, list[list[dict[str, Any]]]]:
+        cap = max_contagem if budget is None else max(0, budget)
         total_acc = 0
         trunc_acc = False
         sols_acc: list[list[dict[str, Any]]] = []
         for sub in opc_subsets:
-            rem = max_contagem - total_acc
+            rem = cap - total_acc
             if rem <= 0:
                 trunc_acc = True
                 break
@@ -590,7 +815,9 @@ def solve_grades(
                     truncada = True
                     break
                 t_k, tr_k, s_k = _solve_subsets(
-                    obrig_cods, list(combinations(opc_valid_cods, k))
+                    obrig_cods,
+                    list(combinations(opc_valid_cods, k)),
+                    budget=max_contagem - total,
                 )
                 total += t_k
                 if tr_k:
@@ -620,7 +847,9 @@ def solve_grades(
                 if k == 0 and not obrig_cods:
                     continue
                 t_k, tr_k, s_k = _solve_subsets(
-                    obrig_cods, list(combinations(opc_valid_cods, k))
+                    obrig_cods,
+                    list(combinations(opc_valid_cods, k)),
+                    budget=max_contagem - total,
                 )
                 if t_k > 0:
                     total, truncada, solucoes_raw = t_k, tr_k, s_k

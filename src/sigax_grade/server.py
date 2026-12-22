@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import urllib.parse
 from copy import deepcopy
@@ -14,7 +15,32 @@ from pathlib import Path
 from typing import Any
 
 from sigax_grade.db import GradeDB
-from sigax_grade.solver import parse_time_minutes, solve_grades
+from sigax_grade.ira import (
+    DEFAULT_META_CREDITOS,
+    atualizar_item_historico_db,
+    calcular_ira,
+    deletar_item_historico_db,
+    exportar_historico_csv,
+    exportar_historico_json,
+    importar_historico_db,
+    listar_historico_db,
+    parse_historico_csv,
+    parse_historico_json,
+    salvar_item_historico_db,
+    simular_ira,
+)
+from sigax_grade.prereqs import (
+    atualizar_obrigatoria_db,
+    construir_grafo_prereqs,
+    deletar_obrigatoria_db,
+    importar_obrigatorias_db,
+    importar_prereqs_auto,
+    listar_obrigatorias_db,
+    salvar_obrigatoria_db,
+    seed_catalogo_inicial_db,
+    verificar_prereqs_grade,
+)
+from sigax_grade.solver import analisar_grade, parse_time_minutes, solve_grades
 
 VALID_ORDENACOES = (
     "menos_janelas",
@@ -60,6 +86,11 @@ def _ics_escape(text: str) -> str:
         .replace("\r\n", "\\n")
         .replace("\n", "\\n")
     )
+
+
+def _safe_filename(name: str, default: str = "grade.ics") -> str:
+    clean = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(name or "").strip()).strip("-.")
+    return clean or default
 
 
 def generate_ics(
@@ -144,6 +175,74 @@ def generate_ics(
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
+
+
+def comparar_favoritos(itens: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compara lado a lado 2+ grades favoritas com métricas e destaques."""
+    enriched: list[dict[str, Any]] = []
+    sets_codigos: list[set[str]] = []
+
+    for fav in itens:
+        turmas = fav.get("turmas") or []
+        analise = analisar_grade(turmas, codigo_curso=fav.get("curso") or None)
+        codigos = {
+            str(t.get("codigo_disciplina") or "").strip().upper()
+            for t in turmas
+            if t.get("codigo_disciplina")
+        }
+        sets_codigos.append(codigos)
+        enriched.append({**fav, "analise": analise})
+
+    destaques: dict[str, list[int]] = {}
+    if enriched:
+        min_jan = min(x["analise"]["janelas_minutos"] for x in enriched)
+        destaques["menos_janelas"] = [
+            x["id"] for x in enriched if x["analise"]["janelas_minutos"] == min_jan
+        ]
+
+        max_livres = max(len(x["analise"]["dias_uteis_livres"]) for x in enriched)
+        destaques["mais_dias_livres"] = [
+            x["id"]
+            for x in enriched
+            if len(x["analise"]["dias_uteis_livres"]) == max_livres
+        ]
+
+        com_ini = [
+            (x["id"], parse_time_minutes(x["analise"]["hora_mais_cedo"]))
+            for x in enriched
+            if x["analise"]["hora_mais_cedo"]
+        ]
+        if com_ini:
+            max_ini = max(v for _, v in com_ini)
+            destaques["comeca_mais_tarde"] = [fid for fid, v in com_ini if v == max_ini]
+
+        com_fim = [
+            (x["id"], parse_time_minutes(x["analise"]["hora_mais_tarde"]))
+            for x in enriched
+            if x["analise"]["hora_mais_tarde"]
+        ]
+        if com_fim:
+            min_fim = min(v for _, v in com_fim)
+            destaques["termina_mais_cedo"] = [fid for fid, v in com_fim if v == min_fim]
+
+        max_vagas = max(x["analise"]["vagas_curso_livres"] for x in enriched)
+        if max_vagas > 0:
+            destaques["mais_vagas_curso"] = [
+                x["id"] for x in enriched if x["analise"]["vagas_curso_livres"] == max_vagas
+            ]
+
+    comuns = sorted(set.intersection(*sets_codigos)) if sets_codigos else []
+    exclusivas = {
+        str(enriched[i]["id"]): sorted(sets_codigos[i] - set(comuns))
+        for i in range(len(enriched))
+    }
+
+    return {
+        "itens": enriched,
+        "destaques": destaques,
+        "disciplinas_comuns": comuns,
+        "disciplinas_exclusivas": exclusivas,
+    }
 
 
 def _normalize_disciplinas_list(
@@ -346,6 +445,12 @@ def _parse_optional_int(val: str | None) -> int | None:
     return int(val)
 
 
+def _parse_optional_float(val: str | None) -> float | None:
+    if val is None or val.strip() == "":
+        return None
+    return float(val.strip().replace(",", "."))
+
+
 def _parse_bool(val: str | None, default: bool = False) -> bool:
     if val is None:
         return default
@@ -359,54 +464,103 @@ def create_server(
     web_dir: Path | str,
     host: str = "127.0.0.1",
     port: int = 8765,
+    seed_prereqs: bool = True,
 ) -> ThreadingHTTPServer:
     """Instancia o ThreadingHTTPServer configurado com as rotas do planejador."""
     store = StateStore(state_path)
     index_file = Path(web_dir) / "index.html"
-    db_lock = threading.Lock()
+    db_lock = db._lock
+
+    if seed_prereqs:
+        with db_lock:
+            seed_catalogo_inicial_db(db, force=False)
 
     class GradeHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            # Silencia logs ruidosos em testes; mantém padrão limpo quando desejado
             return
 
-        def _send_json(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def _send_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            *,
+            download_filename: str | None = None,
+            no_store: bool = True,
+        ) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if no_store:
+                self.send_header("Cache-Control", "no-store")
+            if download_filename:
+                safe = _safe_filename(download_filename)
+                self.send_header("Content-Disposition", f'attachment; filename="{safe}"')
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_json(self, status: int, payload: Any) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, body, "application/json; charset=utf-8")
+
         def _send_html(self, html_bytes: bytes) -> None:
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html_bytes)))
-            self.end_headers()
-            self.wfile.write(html_bytes)
+            self._send_bytes(
+                HTTPStatus.OK, html_bytes, "text/html; charset=utf-8", no_store=False
+            )
 
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0:
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len) if raw_len not in (None, "") else 0
+            except ValueError as exc:
+                raise ValueError("Cabeçalho Content-Length inválido.") from exc
+            if length < 0:
+                raise ValueError("Content-Length negativo.")
+            if length == 0:
                 return {}
             if length > 2_000_000:
                 raise ValueError("Payload JSON excede limite de 2MB.")
             raw = self.rfile.read(length)
-            data = json.loads(raw.decode("utf-8"))
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Payload não está em UTF-8 válido.") from exc
+            data = json.loads(text)
             if not isinstance(data, dict):
                 raise ValueError("Payload JSON deve ser um objeto.")
             return data
 
         def _send_ics(self, ics_text: str, filename: str = "grade.ics") -> None:
-            body = ics_text.encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/calendar; charset=utf-8")
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_bytes(
+                HTTPStatus.OK,
+                ics_text.encode("utf-8"),
+                "text/calendar; charset=utf-8",
+                download_filename=filename,
+            )
+
+        def _active_turmas_from_state(self, state: dict[str, Any]) -> list[dict[str, Any]]:
+            ativo = state["cenarios"][state["cenario_ativo"]]
+            codigos = [d["codigo"] for d in ativo["disciplinas"] if d.get("ativa", True)]
+            tid_by_cod = {
+                d["codigo"].upper(): d.get("turma_id")
+                for d in ativo["disciplinas"]
+                if d.get("ativa", True)
+            }
+            with db_lock:
+                detalhes = db.get_disciplinas_por_codigos(
+                    codigos, ano=ativo["ano"], semestre=ativo["semestre"]
+                )
+            turmas: list[dict[str, Any]] = []
+            for d in detalhes:
+                wanted_tid = tid_by_cod.get(d["codigo"].upper())
+                chosen = next(
+                    (t for t in d["turmas"] if t["id_turma"] == wanted_tid),
+                    d["turmas"][0] if d["turmas"] else None,
+                )
+                if chosen:
+                    turmas.append(chosen)
+            return turmas
 
         def _state_with_details(self, state: dict[str, Any]) -> dict[str, Any]:
             ativo_nome = state["cenario_ativo"]
@@ -447,6 +601,47 @@ def create_server(
                 "disciplinas_detalhes": detalhes,
             }
 
+        def _build_grafo_payload(
+            self,
+            *,
+            filtro_curso: str | None = None,
+            filtro_status: str | None = None,
+        ) -> dict[str, Any]:
+            state = store.load()
+            ativo = state["cenarios"][state["cenario_ativo"]]
+            grade_codigos = {
+                str(d["codigo"]).strip().upper()
+                for d in ativo["disciplinas"]
+                if d.get("ativa", True)
+            }
+            with db_lock:
+                obrigatorias = listar_obrigatorias_db(db)
+                historico = listar_historico_db(db)
+                ofertados = db.list_codigos_ofertados(
+                    ano=ativo["ano"], semestre=ativo["semestre"]
+                )
+            return construir_grafo_prereqs(
+                obrigatorias,
+                historico,
+                codigos_grade_atual=grade_codigos,
+                codigos_ofertados=ofertados,
+                filtro_curso=filtro_curso,
+                filtro_status=filtro_status,
+            )
+
+        def _ira_resumo_payload(self, meta_creditos: float | None = None) -> dict[str, Any]:
+            meta_val = (
+                DEFAULT_META_CREDITOS if meta_creditos is None else max(0.0, float(meta_creditos))
+            )
+            with db_lock:
+                historico = listar_historico_db(db)
+            resumo = calcular_ira(historico, meta_creditos=meta_val)
+            return {
+                "historico": historico,
+                "resumo": resumo,
+                "meta_creditos": meta_val,
+            }
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -461,6 +656,12 @@ def create_server(
                         )
                         return
                     self._send_html(index_file.read_bytes())
+                    return
+
+                if path == "/favicon.ico":
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                     return
 
                 if path == "/api/meta":
@@ -502,141 +703,466 @@ def create_server(
                     self._send_json(HTTPStatus.OK, self._state_with_details(state))
                     return
 
+                # ---- IRA ----
+                if path in ("/api/ira/resumo", "/api/ira"):
+                    meta_cred = _parse_optional_float(q1("meta_creditos"))
+                    self._send_json(HTTPStatus.OK, self._ira_resumo_payload(meta_cred))
+                    return
+
+                if path == "/api/ira/export":
+                    formato = (q1("formato") or "json").strip().lower()
+                    with db_lock:
+                        historico = listar_historico_db(db)
+                    if formato == "csv":
+                        csv_text = exportar_historico_csv(historico)
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            csv_text.encode("utf-8"),
+                            "text/csv; charset=utf-8",
+                            download_filename="historico-ira.csv",
+                        )
+                    else:
+                        json_text = exportar_historico_json(historico)
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            json_text.encode("utf-8"),
+                            "application/json; charset=utf-8",
+                            download_filename="historico-ira.json",
+                        )
+                    return
+
+                # ---- Obrigatórias & Pré-requisitos ----
+                if path == "/api/obrigatorias":
+                    grafo = self._build_grafo_payload(
+                        filtro_curso=q1("curso"),
+                        filtro_status=q1("status"),
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "obrigatorias": grafo["nodes"],
+                            "cursos": grafo["cursos"],
+                            "resumo": grafo["resumo"],
+                        },
+                    )
+                    return
+
+                if path == "/api/prereqs/grafo":
+                    grafo = self._build_grafo_payload(
+                        filtro_curso=q1("curso"),
+                        filtro_status=q1("status"),
+                    )
+                    self._send_json(HTTPStatus.OK, grafo)
+                    return
+
+                # ---- Favoritos ----
+                if path == "/api/favoritos":
+                    with db_lock:
+                        favs = db.list_favoritos()
+                    enriched = [
+                        {
+                            **f,
+                            "analise": analisar_grade(
+                                f["turmas"], codigo_curso=f.get("curso") or None
+                            ),
+                        }
+                        for f in favs
+                    ]
+                    self._send_json(HTTPStatus.OK, {"favoritos": enriched})
+                    return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         def do_PUT(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path != "/api/escolhidas":
-                self._send_json(
-                    HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {parsed.path}"}
-                )
-                return
+            path = parsed.path
             try:
-                body = self._read_json_body()
-                saved = store.save(body)
-                self._send_json(HTTPStatus.OK, self._state_with_details(saved))
-            except (ValueError, json.JSONDecodeError) as exc:
+                if path == "/api/escolhidas":
+                    body = self._read_json_body()
+                    saved = store.save(body)
+                    self._send_json(HTTPStatus.OK, self._state_with_details(saved))
+                    return
+
+                if path.startswith("/api/ira/itens/"):
+                    raw_id = path.removeprefix("/api/ira/itens/").strip("/")
+                    item_id = int(raw_id)
+                    body = self._read_json_body()
+                    updated = atualizar_item_historico_db(db, item_id, body)
+                    if not updated:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Registro não encontrado."})
+                        return
+                    payload = self._ira_resumo_payload(
+                        _parse_optional_float(str(body["meta_creditos"]))
+                        if body.get("meta_creditos") not in (None, "")
+                        else None
+                    )
+                    self._send_json(HTTPStatus.OK, {"item": updated, **payload})
+                    return
+
+                if path.startswith("/api/obrigatorias/"):
+                    codigo = urllib.parse.unquote(
+                        path.removeprefix("/api/obrigatorias/").strip("/")
+                    ).upper()
+                    body = self._read_json_body()
+                    updated = atualizar_obrigatoria_db(db, codigo, body)
+                    if not updated:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": f"Disciplina obrigatória não encontrada: {codigo}"},
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"item": updated, "grafo": self._build_grafo_payload()},
+                    )
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                if path.startswith("/api/ira/itens/"):
+                    item_id = int(path.removeprefix("/api/ira/itens/").strip("/"))
+                    deleted = deletar_item_historico_db(db, item_id)
+                    if not deleted:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Registro não encontrado."})
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"deleted": True, **self._ira_resumo_payload()},
+                    )
+                    return
+
+                if path.startswith("/api/obrigatorias/"):
+                    codigo = urllib.parse.unquote(
+                        path.removeprefix("/api/obrigatorias/").strip("/")
+                    ).upper()
+                    deleted = deletar_obrigatoria_db(db, codigo)
+                    if not deleted:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": f"Disciplina obrigatória não encontrada: {codigo}"},
+                        )
+                        return
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"deleted": True, "grafo": self._build_grafo_payload()},
+                    )
+                    return
+
+                if path.startswith("/api/favoritos/"):
+                    fav_id = int(path.removeprefix("/api/favoritos/").strip("/"))
+                    deleted = db.delete_favorito(fav_id)
+                    if not deleted:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Favorito não encontrado."})
+                        return
+                    self._send_json(HTTPStatus.OK, {"deleted": True})
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
+            except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path == "/api/export.ics":
-                try:
+            path = parsed.path
+
+            try:
+                if path == "/api/export.ics":
                     body = self._read_json_body()
                     cal_name = str(body.get("cal_name") or "sigax-grade").strip()
+                    ref_date: date | None = None
+                    if body.get("semana_inicio"):
+                        ref_date = date.fromisoformat(str(body["semana_inicio"]).strip())
                     turmas = body.get("turmas")
                     if not isinstance(turmas, list):
-                        # Fallback: usa turmas ativas selecionadas do cenário atual
                         state = store.load()
-                        ativo_nome = state["cenario_ativo"]
-                        ativo = state["cenarios"][ativo_nome]
-                        cal_name = str(body.get("cal_name") or f"sigax-grade ({ativo_nome})")
-                        codigos = [
-                            d["codigo"] for d in ativo["disciplinas"] if d.get("ativa", True)
-                        ]
-                        tid_by_cod = {
-                            d["codigo"].upper(): d.get("turma_id")
-                            for d in ativo["disciplinas"]
-                            if d.get("ativa", True)
-                        }
-                        with db_lock:
-                            detalhes = db.get_disciplinas_por_codigos(
-                                codigos, ano=ativo["ano"], semestre=ativo["semestre"]
+                        cal_name = str(
+                            body.get("cal_name") or f"sigax-grade ({state['cenario_ativo']})"
+                        )
+                        turmas = self._active_turmas_from_state(state)
+                    ics_text = generate_ics(turmas, cal_name=cal_name, reference_date=ref_date)
+                    slug = _safe_filename(f"{cal_name}.ics", "grade.ics")
+                    self._send_ics(ics_text, filename=slug)
+                    return
+
+                if path == "/api/grade/analise":
+                    body = self._read_json_body()
+                    state = store.load()
+                    ativo = state["cenarios"][state["cenario_ativo"]]
+                    turmas = body.get("turmas")
+                    if not isinstance(turmas, list):
+                        turmas = self._active_turmas_from_state(state)
+                    bloqueios = (
+                        body["bloqueios"]
+                        if isinstance(body.get("bloqueios"), list)
+                        else ativo["bloqueios"]
+                    )
+                    curso = str(body.get("curso") or ativo["curso"] or "").strip() or None
+                    with db_lock:
+                        obrigatorias = listar_obrigatorias_db(db)
+                        historico = listar_historico_db(db)
+                    alertas_pr = verificar_prereqs_grade(turmas, obrigatorias, historico)
+                    analise = analisar_grade(
+                        turmas,
+                        bloqueios=bloqueios,
+                        codigo_curso=curso,
+                        alertas_extras=alertas_pr,
+                    )
+                    self._send_json(HTTPStatus.OK, analise)
+                    return
+
+                # ---- IRA ----
+                if path == "/api/ira/itens":
+                    body = self._read_json_body()
+                    saved_item = salvar_item_historico_db(db, body)
+                    meta_cred = (
+                        _parse_optional_float(str(body["meta_creditos"]))
+                        if body.get("meta_creditos") not in (None, "")
+                        else None
+                    )
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {"item": saved_item, **self._ira_resumo_payload(meta_cred)},
+                    )
+                    return
+
+                if path == "/api/ira/simular":
+                    body = self._read_json_body()
+                    meta_cred = (
+                        float(body["meta_creditos"])
+                        if body.get("meta_creditos") not in (None, "")
+                        else DEFAULT_META_CREDITOS
+                    )
+                    meta_ira = (
+                        float(body["meta_ira"])
+                        if body.get("meta_ira") not in (None, "")
+                        else None
+                    )
+                    simulacoes = body.get("simulacoes")
+                    if not isinstance(simulacoes, list) and body.get("incluir_grade_atual"):
+                        state = store.load()
+                        turmas = self._active_turmas_from_state(state)
+                        nota_padrao = float(body.get("nota_padrao", 80.0))
+                        simulacoes = []
+                        for t in turmas:
+                            analise_t = analisar_grade([t])
+                            horas = analise_t["carga_horaria_horas"]
+                            cred = round(horas, 1) if horas > 0 else 4.0
+                            simulacoes.append(
+                                {
+                                    "codigo": t["codigo_disciplina"],
+                                    "nome": t["nome_disciplina"],
+                                    "creditos": cred,
+                                    "nota_esperada": nota_padrao,
+                                    "status": "aprovada",
+                                }
                             )
-                        turmas = []
-                        for d in detalhes:
-                            wanted_tid = tid_by_cod.get(d["codigo"].upper())
-                            chosen = next(
-                                (t for t in d["turmas"] if t["id_turma"] == wanted_tid),
-                                d["turmas"][0] if d["turmas"] else None,
-                            )
-                            if chosen:
-                                turmas.append(chosen)
-                    ics_text = generate_ics(turmas, cal_name=cal_name)
-                    self._send_ics(ics_text)
-                except (ValueError, json.JSONDecodeError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                except Exception as exc:
-                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
-                return
+                    with db_lock:
+                        historico = listar_historico_db(db)
+                    sim = simular_ira(
+                        historico,
+                        simulacoes or [],
+                        meta_creditos=meta_cred,
+                        meta_ira=meta_ira,
+                    )
+                    self._send_json(HTTPStatus.OK, sim)
+                    return
 
-            if parsed.path != "/api/combinacoes":
-                self._send_json(
-                    HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {parsed.path}"}
-                )
-                return
-            try:
-                body = self._read_json_body()
-                state = store.load()
-                cen_name = str(body.get("cenario") or state["cenario_ativo"]).strip()
-                base_cen = state["cenarios"].get(cen_name) or state["cenarios"][
-                    state["cenario_ativo"]
-                ]
-                merged = {**base_cen, **body} if body else base_cen
-                pref = {**base_cen["preferencias"], **(body.get("preferencias") or {})}
+                if path == "/api/ira/import":
+                    body = self._read_json_body()
+                    formato = str(body.get("formato") or "auto").strip().lower()
+                    modo = str(body.get("modo") or "merge").strip().lower()
+                    if modo not in ("merge", "replace"):
+                        raise ValueError("Modo de importação inválido. Use 'merge' ou 'replace'.")
+                    conteudo = body.get("conteudo")
+                    if conteudo is None and "itens" in body:
+                        conteudo = body["itens"]
+                    if conteudo is None and "historico" in body:
+                        conteudo = body["historico"]
+                    if formato == "csv":
+                        itens = parse_historico_csv(str(conteudo or ""))
+                    elif formato == "json" or isinstance(conteudo, (list, dict)):
+                        itens = parse_historico_json(conteudo)
+                    else:
+                        txt = str(conteudo or "").strip()
+                        itens = (
+                            parse_historico_json(txt)
+                            if txt.startswith(("{", "["))
+                            else parse_historico_csv(txt)
+                        )
+                    count = importar_historico_db(db, itens, modo=modo)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"importados": count, **self._ira_resumo_payload()},
+                    )
+                    return
 
-                travadas_body = {
-                    str(k).strip().upper(): int(v)
-                    for k, v in (body.get("turmas_travadas") or {}).items()
-                    if str(k).strip() and v not in (None, "")
-                }
-                disc_items = _normalize_disciplinas_list(merged.get("disciplinas"), travadas_body)
-                codigos = [d["codigo"] for d in disc_items]
-                meta_by_cod = {d["codigo"].upper(): d for d in disc_items}
+                # ---- Obrigatórias & Pré-requisitos ----
+                if path == "/api/obrigatorias":
+                    body = self._read_json_body()
+                    saved_ob = salvar_obrigatoria_db(db, body)
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {"item": saved_ob, "grafo": self._build_grafo_payload()},
+                    )
+                    return
 
-                turmas_travadas = {
-                    d["codigo"]: int(d["turma_id"])
-                    for d in disc_items
-                    if d.get("travada") and d.get("turma_id") is not None
-                }
-                turmas_travadas.update(travadas_body)
+                if path == "/api/prereqs/import":
+                    body = self._read_json_body()
+                    formato = str(body.get("formato") or "auto").strip().lower()
+                    modo = str(body.get("modo") or "merge").strip().lower()
+                    if modo not in ("merge", "replace"):
+                        raise ValueError("Modo inválido. Use 'merge' ou 'replace'.")
+                    curso_padrao = str(body.get("curso_padrao") or "UFJF").strip() or "UFJF"
+                    conteudo = body.get("conteudo")
+                    if conteudo is None and "obrigatorias" in body:
+                        conteudo = body["obrigatorias"]
+                    itens = importar_prereqs_auto(
+                        conteudo, formato=formato, curso_padrao=curso_padrao
+                    )
+                    count = importar_obrigatorias_db(db, itens, modo=modo)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"importados": count, "grafo": self._build_grafo_payload()},
+                    )
+                    return
 
-                ano = (
-                    _parse_optional_int(str(merged["ano"]))
-                    if merged.get("ano") is not None
-                    else None
-                )
-                semestre = (
-                    _parse_optional_int(str(merged["semestre"]))
-                    if merged.get("semestre") is not None
-                    else None
-                )
+                if path == "/api/prereqs/seed":
+                    body = self._read_json_body()
+                    force = bool(body.get("force", True))
+                    count = seed_catalogo_inicial_db(db, force=force)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"importados": count, "grafo": self._build_grafo_payload()},
+                    )
+                    return
 
-                with db_lock:
-                    disciplinas = db.get_disciplinas_por_codigos(
-                        codigos, ano=ano, semestre=semestre
+                # ---- Favoritos & Comparador ----
+                if path == "/api/favoritos":
+                    body = self._read_json_body()
+                    state = store.load()
+                    ativo_nome = state["cenario_ativo"]
+                    ativo = state["cenarios"][ativo_nome]
+                    turmas = body.get("turmas")
+                    if not isinstance(turmas, list):
+                        turmas = self._active_turmas_from_state(state)
+                    curso = str(body.get("curso") or ativo["curso"] or "").strip().upper()
+                    analise = analisar_grade(turmas, codigo_curso=curso or None)
+                    saved_fav = db.save_favorito(
+                        nome=str(body.get("nome") or f"Grade {ativo_nome}"),
+                        cenario=str(body.get("cenario") or ativo_nome),
+                        ano=body.get("ano", ativo["ano"]),
+                        semestre=body.get("semestre", ativo["semestre"]),
+                        curso=curso,
+                        turmas=turmas,
+                        metricas=analise,
+                        nota=str(body.get("nota") or ""),
+                    )
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {"favorito": {**saved_fav, "analise": analise}},
+                    )
+                    return
+
+                if path == "/api/favoritos/comparar":
+                    body = self._read_json_body()
+                    raw_ids = body.get("ids") or []
+                    if not isinstance(raw_ids, list) or len(raw_ids) < 2:
+                        raise ValueError("Selecione pelo menos 2 favoritos para comparar.")
+                    ids = [int(x) for x in raw_ids[:4]]
+                    with db_lock:
+                        itens = [f for fid in ids if (f := db.get_favorito(fid)) is not None]
+                    if len(itens) < 2:
+                        raise ValueError("Pelo menos 2 favoritos válidos são necessários.")
+                    self._send_json(HTTPStatus.OK, comparar_favoritos(itens))
+                    return
+
+                # ---- Combinações (Solver) ----
+                if path == "/api/combinacoes":
+                    body = self._read_json_body()
+                    state = store.load()
+                    cen_name = str(body.get("cenario") or state["cenario_ativo"]).strip()
+                    base_cen = state["cenarios"].get(cen_name) or state["cenarios"][
+                        state["cenario_ativo"]
+                    ]
+                    merged = {**base_cen, **body} if body else base_cen
+                    pref = {**base_cen["preferencias"], **(body.get("preferencias") or {})}
+
+                    travadas_body = {
+                        str(k).strip().upper(): int(v)
+                        for k, v in (body.get("turmas_travadas") or {}).items()
+                        if str(k).strip() and v not in (None, "")
+                    }
+                    disc_items = _normalize_disciplinas_list(
+                        merged.get("disciplinas"), travadas_body
+                    )
+                    codigos = [d["codigo"] for d in disc_items]
+                    meta_by_cod = {d["codigo"].upper(): d for d in disc_items}
+
+                    turmas_travadas = {
+                        d["codigo"]: int(d["turma_id"])
+                        for d in disc_items
+                        if d.get("travada") and d.get("turma_id") is not None
+                    }
+                    turmas_travadas.update(travadas_body)
+
+                    ano = (
+                        _parse_optional_int(str(merged["ano"]))
+                        if merged.get("ano") is not None
+                        else None
+                    )
+                    semestre = (
+                        _parse_optional_int(str(merged["semestre"]))
+                        if merged.get("semestre") is not None
+                        else None
                     )
 
-                for d in disciplinas:
-                    info = meta_by_cod.get(d["codigo"].upper(), {})
-                    d["ativa"] = bool(info.get("ativa", True))
-                    d["obrigatoria"] = bool(info.get("obrigatoria", True))
+                    with db_lock:
+                        disciplinas = db.get_disciplinas_por_codigos(
+                            codigos, ano=ano, semestre=semestre
+                        )
 
-                extras = _normalize_prefs_extras(pref)
+                    for d in disciplinas:
+                        info = meta_by_cod.get(d["codigo"].upper(), {})
+                        d["ativa"] = bool(info.get("ativa", True))
+                        d["obrigatoria"] = bool(info.get("obrigatoria", True))
 
-                result = solve_grades(
-                    disciplinas,
-                    turmas_travadas=turmas_travadas,
-                    bloqueios=merged.get("bloqueios") or [],
-                    codigo_curso=merged.get("curso") or None,
-                    exigir_vaga_curso=bool(pref.get("exigir_vaga_curso", False)),
-                    apenas_abertas=bool(pref.get("apenas_abertas", True)),
-                    ordenacao=str(pref.get("ordenacao") or "menos_janelas"),
-                    modo_opcionais=str(pref.get("modo_opcionais") or "nenhuma"),
-                    qtd_opcionais=int(pref.get("qtd_opcionais") or 0),
-                    min_opcionais=extras["min_opcionais"],
-                    max_opcionais=extras["max_opcionais"],
-                    max_horas_semana=extras["max_horas_semana"],
-                    max_retornadas=int(body.get("max_retornadas", 200)),
-                )
-                self._send_json(HTTPStatus.OK, result)
-            except (ValueError, json.JSONDecodeError) as exc:
+                    extras = _normalize_prefs_extras(pref)
+                    max_ret = max(1, min(1000, int(body.get("max_retornadas", 200))))
+
+                    result = solve_grades(
+                        disciplinas,
+                        turmas_travadas=turmas_travadas,
+                        bloqueios=merged.get("bloqueios") or [],
+                        codigo_curso=merged.get("curso") or None,
+                        exigir_vaga_curso=bool(pref.get("exigir_vaga_curso", False)),
+                        apenas_abertas=bool(pref.get("apenas_abertas", True)),
+                        ordenacao=str(pref.get("ordenacao") or "menos_janelas"),
+                        modo_opcionais=str(pref.get("modo_opcionais") or "nenhuma"),
+                        qtd_opcionais=int(pref.get("qtd_opcionais") or 0),
+                        min_opcionais=extras["min_opcionais"],
+                        max_opcionais=extras["max_opcionais"],
+                        max_horas_semana=extras["max_horas_semana"],
+                        max_retornadas=max_ret,
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,8 @@ from typing import Any
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;
 
 CREATE TABLE IF NOT EXISTS departamentos (
     id_depto INTEGER PRIMARY KEY,
@@ -84,6 +88,50 @@ CREATE INDEX IF NOT EXISTS idx_turmas_codigo ON turmas(codigo_disciplina, ano, s
 CREATE INDEX IF NOT EXISTS idx_reservas_turma ON reservas(id_turma);
 CREATE INDEX IF NOT EXISTS idx_reservas_curso ON reservas(codigo_curso);
 CREATE INDEX IF NOT EXISTS idx_horarios_turma ON horarios(id_turma);
+
+CREATE TABLE IF NOT EXISTS historico_academico (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo TEXT NOT NULL,
+    nome TEXT NOT NULL DEFAULT '',
+    creditos REAL NOT NULL DEFAULT 4,
+    carga_horaria INTEGER NOT NULL DEFAULT 60,
+    nota REAL,
+    status TEXT NOT NULL DEFAULT 'aprovada',
+    periodo TEXT NOT NULL DEFAULT '',
+    atualizado_em TEXT NOT NULL,
+    UNIQUE(codigo, periodo)
+);
+
+CREATE TABLE IF NOT EXISTS obrigatorias_curso (
+    codigo TEXT PRIMARY KEY,
+    nome TEXT NOT NULL,
+    curso TEXT NOT NULL DEFAULT 'BCX / Estatística',
+    periodo_sugerido INTEGER NOT NULL DEFAULT 1,
+    creditos REAL NOT NULL DEFAULT 4,
+    obrigatoria INTEGER NOT NULL DEFAULT 1,
+    prereqs_json TEXT NOT NULL DEFAULT '[]',
+    coreqs_json TEXT NOT NULL DEFAULT '[]',
+    min_creditos REAL NOT NULL DEFAULT 0,
+    status_manual TEXT NOT NULL DEFAULT '',
+    atualizado_em TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS grades_favoritas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome TEXT NOT NULL,
+    cenario TEXT NOT NULL DEFAULT 'Plano A',
+    ano INTEGER,
+    semestre INTEGER,
+    curso TEXT NOT NULL DEFAULT '',
+    turmas_json TEXT NOT NULL DEFAULT '[]',
+    metricas_json TEXT NOT NULL DEFAULT '{}',
+    nota TEXT NOT NULL DEFAULT '',
+    criado_em TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_historico_codigo ON historico_academico(codigo);
+CREATE INDEX IF NOT EXISTS idx_historico_periodo ON historico_academico(periodo);
+CREATE INDEX IF NOT EXISTS idx_obrigatorias_curso ON obrigatorias_curso(curso, periodo_sugerido);
 """
 
 
@@ -98,7 +146,12 @@ class GradeDB:
         self.db_path = Path(db_path)
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            check_same_thread=False,
+        )
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
 
@@ -418,62 +471,67 @@ class GradeDB:
         if not turma_rows:
             return []
         ids = [int(r["id_turma"]) for r in turma_rows]
-        placeholders = ",".join("?" for _ in ids)
-
         docentes_map: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
-        for r in self.conn.execute(
-            f"SELECT id_turma, id_docente, nome FROM docentes "
-            f"WHERE id_turma IN ({placeholders}) ORDER BY nome",
-            ids,
-        ):
-            docentes_map[int(r["id_turma"])].append(
-                {"id_docente": int(r["id_docente"]), "nome": r["nome"]}
-            )
-
         reservas_map: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
-        for r in self.conn.execute(
-            f"""
-            SELECT id_reserva, id_turma, codigo_curso, nome_curso, vagas_ofer, vagas_ocup
-            FROM reservas WHERE id_turma IN ({placeholders}) ORDER BY nome_curso
-            """,
-            ids,
-        ):
-            vagas_ofer = int(r["vagas_ofer"])
-            vagas_ocup = int(r["vagas_ocup"])
-            reservas_map[int(r["id_turma"])].append(
-                {
-                    "id_reserva": int(r["id_reserva"]),
-                    "codigo_curso": r["codigo_curso"],
-                    "nome_curso": r["nome_curso"],
-                    "vagas_ofer": vagas_ofer,
-                    "vagas_ocup": vagas_ocup,
-                    "vagas_livres": max(vagas_ofer - vagas_ocup, 0),
-                }
-            )
-
         horarios_map: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
-        for r in self.conn.execute(
-            f"""
-            SELECT id_horario, id_turma, dia, dia_numerico, dia_abreviado,
-                   hora_inicio, hora_fim, hora_inicio_abrev, hora_fim_abrev, dependencia
-            FROM horarios WHERE id_turma IN ({placeholders})
-            ORDER BY dia_numerico, hora_inicio
-            """,
-            ids,
-        ):
-            horarios_map[int(r["id_turma"])].append(
-                {
-                    "id_horario": int(r["id_horario"]),
-                    "dia": r["dia"],
-                    "dia_numerico": int(r["dia_numerico"]),
-                    "dia_abreviado": r["dia_abreviado"],
-                    "hora_inicio": r["hora_inicio"],
-                    "hora_fim": r["hora_fim"],
-                    "hora_inicio_abrev": r["hora_inicio_abrev"],
-                    "hora_fim_abrev": r["hora_fim_abrev"],
-                    "dependencia": r["dependencia"],
-                }
-            )
+
+        # Chunking evita estourar SQLITE_MAX_VARIABLE_NUMBER (999) em catálogos grandes.
+        chunk_size = 500
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+
+            for r in self.conn.execute(
+                f"SELECT id_turma, id_docente, nome FROM docentes "
+                f"WHERE id_turma IN ({placeholders}) ORDER BY nome",
+                chunk,
+            ):
+                docentes_map[int(r["id_turma"])].append(
+                    {"id_docente": int(r["id_docente"]), "nome": r["nome"]}
+                )
+
+            for r in self.conn.execute(
+                f"""
+                SELECT id_reserva, id_turma, codigo_curso, nome_curso, vagas_ofer, vagas_ocup
+                FROM reservas WHERE id_turma IN ({placeholders}) ORDER BY nome_curso
+                """,
+                chunk,
+            ):
+                vagas_ofer = int(r["vagas_ofer"])
+                vagas_ocup = int(r["vagas_ocup"])
+                reservas_map[int(r["id_turma"])].append(
+                    {
+                        "id_reserva": int(r["id_reserva"]),
+                        "codigo_curso": r["codigo_curso"],
+                        "nome_curso": r["nome_curso"],
+                        "vagas_ofer": vagas_ofer,
+                        "vagas_ocup": vagas_ocup,
+                        "vagas_livres": max(vagas_ofer - vagas_ocup, 0),
+                    }
+                )
+
+            for r in self.conn.execute(
+                f"""
+                SELECT id_horario, id_turma, dia, dia_numerico, dia_abreviado,
+                       hora_inicio, hora_fim, hora_inicio_abrev, hora_fim_abrev, dependencia
+                FROM horarios WHERE id_turma IN ({placeholders})
+                ORDER BY dia_numerico, hora_inicio
+                """,
+                chunk,
+            ):
+                horarios_map[int(r["id_turma"])].append(
+                    {
+                        "id_horario": int(r["id_horario"]),
+                        "dia": r["dia"],
+                        "dia_numerico": int(r["dia_numerico"]),
+                        "dia_abreviado": r["dia_abreviado"],
+                        "hora_inicio": r["hora_inicio"],
+                        "hora_fim": r["hora_fim"],
+                        "hora_inicio_abrev": r["hora_inicio_abrev"],
+                        "hora_fim_abrev": r["hora_fim_abrev"],
+                        "dependencia": r["dependencia"],
+                    }
+                )
 
         result: list[dict[str, Any]] = []
         for r in turma_rows:
@@ -655,3 +713,139 @@ class GradeDB:
                     }
                 )
         return ordered
+
+    def list_codigos_ofertados(
+        self,
+        *,
+        ano: int | None = None,
+        semestre: int | None = None,
+    ) -> set[str]:
+        """Retorna códigos de disciplinas com turmas cadastradas no período."""
+        where: list[str] = []
+        params: list[Any] = []
+        if ano is not None:
+            where.append("ano = ?")
+            params.append(ano)
+        if semestre is not None:
+            where.append("semestre = ?")
+            params.append(semestre)
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        rows = self.conn.execute(
+            f"SELECT DISTINCT UPPER(codigo_disciplina) AS cod FROM turmas {where_sql}",
+            params,
+        ).fetchall()
+        return {str(r["cod"]).strip().upper() for r in rows if r["cod"]}
+
+    # ---- Persistência de Favoritos de Grade ----
+
+    def list_favoritos(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT id, nome, cenario, ano, semestre, curso,
+                   turmas_json, metricas_json, nota, criado_em
+            FROM grades_favoritas
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                turmas = json.loads(r["turmas_json"] or "[]")
+            except json.JSONDecodeError:
+                turmas = []
+            try:
+                metricas = json.loads(r["metricas_json"] or "{}")
+            except json.JSONDecodeError:
+                metricas = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "nome": r["nome"],
+                    "cenario": r["cenario"],
+                    "ano": r["ano"],
+                    "semestre": r["semestre"],
+                    "curso": r["curso"],
+                    "turmas": turmas if isinstance(turmas, list) else [],
+                    "metricas": metricas if isinstance(metricas, dict) else {},
+                    "nota": r["nota"],
+                    "criado_em": r["criado_em"],
+                }
+            )
+        return out
+
+    def get_favorito(self, fav_id: int) -> dict[str, Any] | None:
+        r = self.conn.execute(
+            """
+            SELECT id, nome, cenario, ano, semestre, curso,
+                   turmas_json, metricas_json, nota, criado_em
+            FROM grades_favoritas
+            WHERE id = ?
+            """,
+            (int(fav_id),),
+        ).fetchone()
+        if not r:
+            return None
+        return {
+            "id": int(r["id"]),
+            "nome": r["nome"],
+            "cenario": r["cenario"],
+            "ano": r["ano"],
+            "semestre": r["semestre"],
+            "curso": r["curso"],
+            "turmas": json.loads(r["turmas_json"] or "[]"),
+            "metricas": json.loads(r["metricas_json"] or "{}"),
+            "nota": r["nota"],
+            "criado_em": r["criado_em"],
+        }
+
+    def save_favorito(
+        self,
+        *,
+        nome: str,
+        cenario: str = "Plano A",
+        ano: int | None = None,
+        semestre: int | None = None,
+        curso: str = "",
+        turmas: list[dict[str, Any]],
+        metricas: dict[str, Any] | None = None,
+        nota: str = "",
+    ) -> dict[str, Any]:
+        clean_nome = str(nome or "").strip()
+        if not clean_nome:
+            raise ValueError("Nome do favorito não pode ser vazio.")
+        if not isinstance(turmas, list) or not turmas:
+            raise ValueError("Selecione ao menos uma turma para salvar nos favoritos.")
+        now = _now_iso()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT INTO grades_favoritas (
+                    nome, cenario, ano, semestre, curso,
+                    turmas_json, metricas_json, nota, criado_em
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_nome,
+                    str(cenario or "Plano A").strip(),
+                    int(ano) if ano is not None else None,
+                    int(semestre) if semestre is not None else None,
+                    str(curso or "").strip().upper(),
+                    json.dumps(turmas, ensure_ascii=False),
+                    json.dumps(metricas or {}, ensure_ascii=False),
+                    str(nota or "").strip(),
+                    now,
+                ),
+            )
+            fav_id = int(cur.lastrowid)
+        saved = self.get_favorito(fav_id)
+        assert saved is not None
+        return saved
+
+    def delete_favorito(self, fav_id: int) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM grades_favoritas WHERE id = ?",
+                (int(fav_id),),
+            )
+            return cur.rowcount > 0

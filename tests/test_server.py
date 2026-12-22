@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.error
 import urllib.request
 from datetime import date
 from pathlib import Path
@@ -15,6 +16,13 @@ FIXTURES = Path(__file__).parent / "fixtures"
 WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen(req_or_url: str | urllib.request.Request, timeout: float = 5):
+    return _NO_PROXY_OPENER.open(req_or_url, timeout=timeout)
+
+
 def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(
@@ -23,8 +31,23 @@ def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tu
         method=method,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with _urlopen(req, timeout=5) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def _http_status_err(url: str, method: str = "GET", payload: dict | None = None) -> int:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with _urlopen(req, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
 
 
 def _seed(db: GradeDB) -> None:
@@ -68,7 +91,7 @@ def test_server_rotas_catalogo_escolhidas_e_combinacoes(tmp_path: Path) -> None:
 
         try:
             # 1. HTML da SPA
-            with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            with _urlopen(f"{base}/", timeout=5) as resp:
                 assert resp.status == 200
                 html = resp.read().decode("utf-8")
                 assert "sigax-grade" in html
@@ -289,7 +312,7 @@ def test_cenarios_bloqueios_multidia_opcionais_e_export_ics(tmp_path: Path) -> N
                 method="POST",
                 headers={"Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with _urlopen(req, timeout=5) as resp:
                 assert resp.status == 200
                 assert "text/calendar" in resp.headers.get("Content-Type", "")
                 ics_body = resp.read().decode("utf-8")
@@ -410,6 +433,215 @@ def test_meta_apenas_com_turmas_e_faixa_aplicada_nas_combinacoes(tmp_path: Path)
                 c["metricas"]["carga_horaria_minutos"] <= 300 for c in ceiling_5h["combinacoes"]
             )
             assert ceiling_5h["total_combinacoes"] < solved["total_combinacoes"]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+
+def test_endpoints_ira_prereqs_analise_e_favoritos(tmp_path: Path) -> None:
+    db_path = tmp_path / "sigax_full.db"
+    state_path = tmp_path / "escolhidas.json"
+
+    with GradeDB(db_path) as db:
+        _seed(db)
+        server = create_server(
+            db=db, state_path=state_path, web_dir=WEB_DIR, host="127.0.0.1", port=0
+        )
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            # 1. IRA: CRUD + simulação + import/export
+            st, created = _http_json(
+                f"{base}/api/ira/itens",
+                method="POST",
+                payload={
+                    "codigo": "MAT154",
+                    "nome": "Cálculo I",
+                    "creditos": 4,
+                    "nota": 80,
+                    "status": "aprovada",
+                    "periodo": "2024.1",
+                },
+            )
+            assert st == 201
+            assert created["resumo"]["ira_atual"] == 80.0
+            item_id = created["item"]["id"]
+
+            st, upd = _http_json(
+                f"{base}/api/ira/itens/{item_id}",
+                method="PUT",
+                payload={"nota": 90},
+            )
+            assert st == 200
+            assert upd["resumo"]["ira_atual"] == 90.0
+
+            st, sim = _http_json(
+                f"{base}/api/ira/simular",
+                method="POST",
+                payload={
+                    "simulacoes": [
+                        {
+                            "codigo": "MAT156",
+                            "creditos": 4,
+                            "nota_esperada": 70,
+                            "status": "aprovada",
+                        }
+                    ],
+                    "meta_ira": 85,
+                },
+            )
+            assert st == 200
+            assert sim["ira_simulado"] == 80.0
+            assert sim["delta_ira"] == -10.0
+            assert sim["meta_info"]["nota_media_necessaria"] == 80.0
+
+            st, imp_ira = _http_json(
+                f"{base}/api/ira/import",
+                method="POST",
+                payload={
+                    "formato": "csv",
+                    "modo": "merge",
+                    "conteudo": (
+                        "codigo,nome,creditos,nota,status,periodo\n"
+                        "DCC119,Algoritmos,4,100,aprovada,2024.1\n"
+                    ),
+                },
+            )
+            assert st == 200
+            assert imp_ira["importados"] == 1
+            assert imp_ira["resumo"]["ira_atual"] == 95.0
+
+            with _urlopen(f"{base}/api/ira/export?formato=csv", timeout=5) as resp:
+                assert resp.status == 200
+                csv_body = resp.read().decode("utf-8")
+                assert "MAT154" in csv_body and "DCC119" in csv_body
+
+            # 2. Obrigatórias & Pré-requisitos (seed automático ativo)
+            st, grafo = _http_json(f"{base}/api/prereqs/grafo")
+            assert st == 200
+            assert grafo["resumo"]["total"] >= 20
+            nodes = {n["codigo"]: n for n in grafo["nodes"]}
+            assert nodes["MAT154"]["status"] == "aprovada"
+            assert nodes["DCC013"]["status"] == "liberada"
+
+            st, ob_new = _http_json(
+                f"{base}/api/obrigatorias",
+                method="POST",
+                payload={
+                    "codigo": "DCC008",
+                    "nome": "Algoritmos Avançados",
+                    "curso": "DCC",
+                    "periodo_sugerido": 4,
+                    "creditos": 4,
+                    "prereqs": ["DCC013"],
+                },
+            )
+            assert st == 201
+            assert ob_new["item"]["codigo"] == "DCC008"
+
+            st, ob_upd = _http_json(
+                f"{base}/api/obrigatorias/DCC008",
+                method="PUT",
+                payload={"periodo_sugerido": 5},
+            )
+            assert st == 200
+            assert ob_upd["item"]["periodo_sugerido"] == 5
+
+            st, imp_pr = _http_json(
+                f"{base}/api/prereqs/import",
+                method="POST",
+                payload={
+                    "formato": "ufjf",
+                    "modo": "merge",
+                    "curso_padrao": "DCC",
+                    "conteudo": "4º Período\nDCC777 - Compiladores (60h) - Pré-req: DCC013",
+                },
+            )
+            assert st == 200
+            assert imp_pr["importados"] == 1
+
+            # 3. Análise da grade + alerta de pré-requisito pendente (DCC008 exige DCC013)
+            _http_json(
+                f"{base}/api/escolhidas",
+                method="PUT",
+                payload={
+                    "ano": 2027,
+                    "semestre": 1,
+                    "curso": "35A",
+                    "disciplinas": ["DCC008", "DCC012"],
+                },
+            )
+            st, analise = _http_json(f"{base}/api/grade/analise", method="POST", payload={})
+            assert st == 200
+            assert analise["total_disciplinas"] == 2
+            assert analise["carga_horaria_horas"] > 0
+            assert any(
+                a["tipo"] == "prereq_pendente" and a["codigo"] == "DCC008"
+                for a in analise["alertas"]
+            )
+
+            # Simular IRA puxando grade atual
+            st, sim_grade = _http_json(
+                f"{base}/api/ira/simular",
+                method="POST",
+                payload={"incluir_grade_atual": True, "nota_padrao": 85},
+            )
+            assert st == 200
+            assert len(sim_grade["itens"]) == 2
+
+            # 4. Favoritos & Comparador lado a lado
+            st, solved = _http_json(f"{base}/api/combinacoes", method="POST", payload={})
+            assert st == 200
+            turmas_combo = solved["combinacoes"][0]["turmas"]
+
+            st, f1 = _http_json(
+                f"{base}/api/favoritos",
+                method="POST",
+                payload={"nome": "Grade Manhã", "turmas": turmas_combo},
+            )
+            assert st == 201
+            st, f2 = _http_json(
+                f"{base}/api/favoritos",
+                method="POST",
+                payload={"nome": "Grade Compacta", "turmas": turmas_combo[:1]},
+            )
+            assert st == 201
+            id1, id2 = f1["favorito"]["id"], f2["favorito"]["id"]
+
+            st, fav_list = _http_json(f"{base}/api/favoritos")
+            assert st == 200
+            assert len(fav_list["favoritos"]) == 2
+
+            st, comp = _http_json(
+                f"{base}/api/favoritos/comparar",
+                method="POST",
+                payload={"ids": [id1, id2]},
+            )
+            assert st == 200
+            assert len(comp["itens"]) == 2
+            assert len(comp["disciplinas_comuns"]) == 1
+            assert comp["disciplinas_exclusivas"][str(id1)]
+            assert "menos_janelas" in comp["destaques"]
+
+            # Delete favorito e item IRA + validação 400 em payload inválido
+            st, _ = _http_json(f"{base}/api/favoritos/{id2}", method="DELETE")
+            assert st == 200
+            st, _ = _http_json(f"{base}/api/ira/itens/{item_id}", method="DELETE")
+            assert st == 200
+            assert (
+                _http_status_err(f"{base}/api/ira/itens", method="POST", payload={"codigo": ""})
+                == 400
+            )
+            assert (
+                _http_status_err(
+                    f"{base}/api/favoritos/comparar", method="POST", payload={"ids": [id1]}
+                )
+                == 400
+            )
         finally:
             server.shutdown()
             server.server_close()

@@ -39,11 +39,13 @@ def load_env_file(path: Path | str) -> dict[str, str]:
         )
 
     values: dict[str, str] = {}
-    with env_path.open(encoding="utf-8") as fh:
+    with env_path.open(encoding="utf-8-sig") as fh:
         for raw_line in fh:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
+            if line.startswith("export "):
+                line = line[7:].strip()
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip()
@@ -126,6 +128,10 @@ class SigaClient:
             timeout=self.timeout,
         )
         loc = login_resp.headers.get("Location", "")
+        if login_resp.status_code >= 400:
+            raise RuntimeError(
+                f"Erro HTTP {login_resp.status_code} ao autenticar no auth.ufjf.br."
+            )
         if "login?error" in loc or login_resp.status_code == 200:
             raise ValueError("Credenciais inválidas no auth.ufjf.br.")
 
@@ -170,8 +176,11 @@ class SigaClient:
                 f"Falha ao trocar código OAuth por token (HTTP {token_resp.status_code})."
             )
 
-        token_data = token_resp.json()
-        self.access_token = token_data.get("access_token")
+        try:
+            token_data = token_resp.json()
+        except ValueError as exc:
+            raise RuntimeError("Resposta não-JSON ao trocar código OAuth por token.") from exc
+        self.access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
         if not self.access_token:
             raise RuntimeError("Servidor OAuth não retornou access_token.")
         return self.access_token
@@ -254,7 +263,13 @@ class SigaClient:
                 snippet = (resp.text or "")[:200]
                 raise RuntimeError(f"Erro HTTP {resp.status_code} em {endpoint}: {snippet}")
 
-            return resp.json()
+            try:
+                return resp.json()
+            except ValueError as exc:
+                snippet = (resp.text or "")[:200]
+                raise RuntimeError(
+                    f"Resposta não-JSON recebida em {endpoint}: {snippet}"
+                ) from exc
 
         raise RuntimeError(f"Falha após retries em {endpoint}: {last_exc}")
 

@@ -1,0 +1,1159 @@
+"""Gerenciamento de matérias obrigatórias, pré-requisitos, grafo topológico e importação UFJF."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from collections import deque
+from datetime import UTC, datetime
+from typing import Any
+
+from sigax_grade.db import GradeDB
+from sigax_grade.ira import calcular_ira
+
+STATUS_MANUAIS_VALIDOS = ("", "aprovada", "cursando", "pendente", "dispensada")
+
+# Catálogo inicial editável de disciplinas comuns do BCX, Estatística e DCC da UFJF.
+CATALOGO_INICIAL_UFJF: list[dict[str, Any]] = [
+    # 1º Período — Base BCX
+    {
+        "codigo": "MAT154",
+        "nome": "Cálculo I",
+        "curso": "BCX",
+        "periodo_sugerido": 1,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": [],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "MAT155",
+        "nome": "Geometria Analítica e Sistemas Lineares",
+        "curso": "BCX",
+        "periodo_sugerido": 1,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": [],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "DCC119",
+        "nome": "Algoritmos",
+        "curso": "BCX / DCC",
+        "periodo_sugerido": 1,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": [],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "DCC120",
+        "nome": "Laboratório de Programação",
+        "curso": "BCX / DCC",
+        "periodo_sugerido": 1,
+        "creditos": 2,
+        "obrigatoria": True,
+        "prereqs": [],
+        "coreqs": ["DCC119"],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "ICE001",
+        "nome": "Introdução às Ciências Exatas",
+        "curso": "BCX",
+        "periodo_sugerido": 1,
+        "creditos": 2,
+        "obrigatoria": True,
+        "prereqs": [],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "QUI125",
+        "nome": "Química Fundamental",
+        "curso": "BCX",
+        "periodo_sugerido": 1,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": [],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    # 2º Período
+    {
+        "codigo": "MAT156",
+        "nome": "Cálculo II",
+        "curso": "BCX",
+        "periodo_sugerido": 2,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT154", "MAT155"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "MAT158",
+        "nome": "Álgebra Linear",
+        "curso": "BCX / Estatística",
+        "periodo_sugerido": 2,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT155"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "FIS073",
+        "nome": "Física I",
+        "curso": "BCX",
+        "periodo_sugerido": 2,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT154"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "EST028",
+        "nome": "Introdução à Estatística",
+        "curso": "BCX / Estatística",
+        "periodo_sugerido": 2,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": [],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "DCC013",
+        "nome": "Estrutura de Dados",
+        "curso": "DCC",
+        "periodo_sugerido": 2,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["DCC119"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    # 3º Período
+    {
+        "codigo": "MAT157",
+        "nome": "Cálculo III",
+        "curso": "BCX / Estatística",
+        "periodo_sugerido": 3,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT156"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "EST029",
+        "nome": "Probabilidade I",
+        "curso": "Estatística",
+        "periodo_sugerido": 3,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT154", "EST028"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "DCC025",
+        "nome": "Orientação a Objetos",
+        "curso": "DCC",
+        "periodo_sugerido": 3,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["DCC119"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "DCC012",
+        "nome": "Estrutura de Dados II",
+        "curso": "DCC",
+        "periodo_sugerido": 3,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["DCC013"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "EST035",
+        "nome": "Estatística Computacional I",
+        "curso": "Estatística",
+        "periodo_sugerido": 3,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["DCC119", "EST028"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    # 4º Período
+    {
+        "codigo": "EST030",
+        "nome": "Probabilidade II",
+        "curso": "Estatística",
+        "periodo_sugerido": 4,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT156", "EST029"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "DCC059",
+        "nome": "Teoria dos Grafos",
+        "curso": "DCC",
+        "periodo_sugerido": 4,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["DCC013"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "DCC060",
+        "nome": "Banco de Dados",
+        "curso": "DCC",
+        "periodo_sugerido": 4,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["DCC013"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "EST036",
+        "nome": "Amostragem",
+        "curso": "Estatística",
+        "periodo_sugerido": 4,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["EST029"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    # 5º Período
+    {
+        "codigo": "EST031",
+        "nome": "Inferência Estatística I",
+        "curso": "Estatística",
+        "periodo_sugerido": 5,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["EST030"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "EST032",
+        "nome": "Análise de Regressão",
+        "curso": "Estatística",
+        "periodo_sugerido": 5,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT158", "EST030"],
+        "coreqs": ["EST031"],
+        "min_creditos": 0,
+    },
+    # 6º Período
+    {
+        "codigo": "EST033",
+        "nome": "Análise Multivariada",
+        "curso": "Estatística",
+        "periodo_sugerido": 6,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["MAT158", "EST031"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "EST040",
+        "nome": "Séries Temporais",
+        "curso": "Estatística",
+        "periodo_sugerido": 6,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["EST031", "EST032"],
+        "coreqs": [],
+        "min_creditos": 0,
+    },
+    {
+        "codigo": "EST099",
+        "nome": "Trabalho de Conclusão de Curso (TCC)",
+        "curso": "Estatística",
+        "periodo_sugerido": 7,
+        "creditos": 4,
+        "obrigatoria": True,
+        "prereqs": ["EST031"],
+        "coreqs": [],
+        "min_creditos": 40,
+    },
+]
+
+_CODE_TOKEN_RE = re.compile(r"\b[A-Z]{2,5}\d{3,4}[A-Z]?\b")
+_PERIODO_HEADING_RE = re.compile(r"^\s*(\d{1,2})\s*[º°o]?\s*(?:per[ií]odo|semestre)", re.IGNORECASE)
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _parse_code_list(raw: Any, *, exclude: str = "") -> list[str]:
+    if raw is None or raw == "":
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, list):
+        for x in raw:
+            s = str(x or "").strip().upper()
+            if s:
+                tokens.append(s)
+    else:
+        text = str(raw).strip().upper()
+        if text in ("-", "NENHUM", "NENHUMA", "NONE", "N/A", "SEM", "[]"):
+            return []
+        # Extrai códigos separados por vírgula, ponto-e-vírgula, +, / ou " E "
+        for part in re.split(r"[,;+/|]|\bE\b|\bAND\b", text):
+            clean = part.strip()
+            if not clean:
+                continue
+            found = _CODE_TOKEN_RE.findall(clean)
+            if found:
+                tokens.extend(found)
+            elif re.match(r"^[A-Z0-9_-]{3,16}$", clean):
+                tokens.append(clean)
+
+    seen: set[str] = set()
+    out: list[str] = []
+    ex = exclude.upper()
+    for t in tokens:
+        if t and t != ex and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
+    """Valida e normaliza uma disciplina obrigatória e suas regras de pré-requisito."""
+    if not isinstance(raw, dict):
+        raise ValueError("Disciplina obrigatória deve ser um objeto.")
+
+    codigo = str(
+        raw.get("codigo") or raw.get("cod") or raw.get("disciplina") or ""
+    ).strip().upper()
+    if not codigo:
+        raise ValueError("Código da disciplina obrigatória é obrigatório.")
+
+    nome = str(raw.get("nome") or raw.get("nome_disciplina") or codigo).strip()
+    curso = str(raw.get("curso") or "BCX / Estatística").strip() or "BCX / Estatística"
+
+    per_raw = raw.get("periodo_sugerido")
+    if per_raw in (None, ""):
+        per_raw = raw.get("periodo")
+    periodo = 1
+    if per_raw not in (None, ""):
+        m = re.search(r"\d+", str(per_raw))
+        periodo = int(m.group(0)) if m else 1
+    periodo = max(1, min(12, periodo))
+
+    cred_raw = raw.get("creditos")
+    if cred_raw in (None, ""):
+        ch_raw = raw.get("carga_horaria") or raw.get("ch")
+        if ch_raw not in (None, ""):
+            m_ch = re.search(r"[\d.,]+", str(ch_raw))
+            ch_val = float(m_ch.group(0).replace(",", ".")) if m_ch else 60.0
+            creditos = round(ch_val / 15.0, 2) if ch_val >= 15 else ch_val
+        else:
+            creditos = 4.0
+    else:
+        creditos = float(str(cred_raw).strip().replace(",", "."))
+    if creditos <= 0:
+        raise ValueError(f"Créditos inválidos para {codigo}: {creditos}")
+
+    obrig_raw = raw.get("obrigatoria", True)
+    if isinstance(obrig_raw, str):
+        obrigatoria = obrig_raw.strip().lower() not in (
+            "0",
+            "false",
+            "nao",
+            "não",
+            "opc",
+            "opcional",
+        )
+    else:
+        obrigatoria = bool(obrig_raw)
+
+    prereqs_raw = (
+        raw.get("prereqs")
+        if "prereqs" in raw
+        else raw.get("pre_requisitos", raw.get("prerequisitos", raw.get("prereq", [])))
+    )
+    coreqs_raw = (
+        raw.get("coreqs")
+        if "coreqs" in raw
+        else raw.get("co_requisitos", raw.get("corequisitos", raw.get("coreq", [])))
+    )
+    prereqs = _parse_code_list(prereqs_raw, exclude=codigo)
+    coreqs = [c for c in _parse_code_list(coreqs_raw, exclude=codigo) if c not in prereqs]
+
+    min_cred_raw = raw.get("min_creditos", raw.get("creditos_minimos", 0))
+    if min_cred_raw in (None, ""):
+        min_creditos = 0.0
+    else:
+        min_creditos = max(0.0, float(str(min_cred_raw).strip().replace(",", ".")))
+
+    status_manual = str(raw.get("status_manual") or raw.get("status") or "").strip().lower()
+    if status_manual in ("liberada", "bloqueada", "auto"):
+        status_manual = ""
+    if status_manual not in STATUS_MANUAIS_VALIDOS:
+        raise ValueError(
+            f"status_manual inválido para {codigo}: {status_manual!r}. "
+            f"Use: {', '.join(s or '(auto)' for s in STATUS_MANUAIS_VALIDOS)}."
+        )
+
+    return {
+        "codigo": codigo,
+        "nome": nome,
+        "curso": curso,
+        "periodo_sugerido": periodo,
+        "creditos": round(creditos, 2),
+        "obrigatoria": obrigatoria,
+        "prereqs": prereqs,
+        "coreqs": coreqs,
+        "min_creditos": round(min_creditos, 2),
+        "status_manual": status_manual,
+    }
+
+
+def _resolver_estados_e_grafo(
+    obrigatorias: list[dict[str, Any]],
+    historico: list[dict[str, Any]] | None = None,
+    *,
+    codigos_grade_atual: set[str] | None = None,
+    codigos_ofertados: set[str] | None = None,
+) -> dict[str, Any]:
+    hist = historico or []
+    ira_base = calcular_ira(hist)
+    grade_set = {c.strip().upper() for c in (codigos_grade_atual or set()) if c.strip()}
+    ofertados_set = {c.strip().upper() for c in (codigos_ofertados or set()) if c.strip()}
+
+    hist_aprovadas: set[str] = set()
+    hist_cursando: set[str] = set()
+    for h in hist:
+        cod = str(h.get("codigo") or "").strip().upper()
+        st = str(h.get("status") or "").strip().lower()
+        if not cod:
+            continue
+        if st in ("aprovada", "dispensada"):
+            hist_aprovadas.add(cod)
+        elif st == "cursando":
+            hist_cursando.add(cod)
+
+    by_code: dict[str, dict[str, Any]] = {}
+    for ob in obrigatorias:
+        cod = str(ob["codigo"]).strip().upper()
+        by_code[cod] = dict(ob, codigo=cod)
+
+    aprovadas = set(hist_aprovadas)
+    cursando = set(hist_cursando) | grade_set
+    creditos_integralizados = float(ira_base["creditos_integralizados"])
+
+    for cod, ob in by_code.items():
+        sm = str(ob.get("status_manual") or "").strip().lower()
+        if sm in ("aprovada", "dispensada"):
+            if cod not in aprovadas:
+                creditos_integralizados += float(ob.get("creditos") or 0.0)
+            aprovadas.add(cod)
+            cursando.discard(cod)
+        elif sm == "cursando":
+            if cod not in hist_aprovadas:
+                cursando.add(cod)
+        elif sm == "pendente":
+            if cod not in hist_aprovadas:
+                aprovadas.discard(cod)
+            if cod not in hist_cursando:
+                cursando.discard(cod)
+
+    cursando -= aprovadas
+
+    # Pré-requisitos diretos satisfeitos (sem contar co-requisitos ainda)
+    def _prereqs_ok(ob: dict[str, Any]) -> tuple[bool, list[str]]:
+        faltando_pr = [p for p in (ob.get("prereqs") or []) if p not in aprovadas]
+        motivos: list[str] = []
+        if faltando_pr:
+            motivos.append(f"Pré-requisito(s) pendente(s): {', '.join(faltando_pr)}")
+        min_c = float(ob.get("min_creditos") or 0.0)
+        if min_c > 0 and creditos_integralizados < min_c:
+            motivos.append(
+                f"Exige {min_c:g} créditos integralizados "
+                f"(você possui {creditos_integralizados:g})."
+            )
+        return (len(motivos) == 0), motivos
+
+    prereq_ok_map: dict[str, tuple[bool, list[str]]] = {
+        cod: _prereqs_ok(ob) for cod, ob in by_code.items()
+    }
+
+    # Monta arestas e calcula ordenação topológica (Kahn)
+    adj_prereq: dict[str, list[str]] = {cod: [] for cod in by_code}
+    in_deg: dict[str, int] = {cod: 0 for cod in by_code}
+    edges: list[dict[str, Any]] = []
+
+    for cod, ob in by_code.items():
+        for p in ob.get("prereqs") or []:
+            if p in by_code:
+                adj_prereq[p].append(cod)
+                in_deg[cod] += 1
+                edges.append(
+                    {
+                        "from": p,
+                        "to": cod,
+                        "tipo": "prereq",
+                        "satisfeita": p in aprovadas,
+                    }
+                )
+        for c in ob.get("coreqs") or []:
+            if c in by_code:
+                edges.append(
+                    {
+                        "from": c,
+                        "to": cod,
+                        "tipo": "coreq",
+                        "satisfeita": c in aprovadas or c in cursando,
+                    }
+                )
+
+    q: deque[str] = deque(sorted(c for c, deg in in_deg.items() if deg == 0))
+    level: dict[str, int] = {c: 0 for c in q}
+    topo_order: list[str] = []
+
+    while q:
+        u = q.popleft()
+        topo_order.append(u)
+        for v in adj_prereq[u]:
+            level[v] = max(level.get(v, 0), level[u] + 1)
+            in_deg[v] -= 1
+            if in_deg[v] == 0:
+                q.append(v)
+
+    ciclos: list[str] = []
+    if len(topo_order) < len(by_code):
+        ciclos = sorted(c for c in by_code if c not in level)
+        for c in ciclos:
+            level[c] = max(0, int(by_code[c].get("periodo_sugerido") or 1) - 1)
+            topo_order.append(c)
+
+    # Impacto transitivo (quantas disciplinas dependem direta ou indiretamente deste nó)
+    def _count_descendants(start: str) -> int:
+        visited: set[str] = set()
+        stack = list(adj_prereq.get(start, []))
+        while stack:
+            nxt = stack.pop()
+            if nxt in visited or nxt == start:
+                continue
+            visited.add(nxt)
+            stack.extend(adj_prereq.get(nxt, []))
+        return len(visited)
+
+    nodes: list[dict[str, Any]] = []
+    for cod, ob in by_code.items():
+        ok_pr, motivos = prereq_ok_map[cod]
+        motivos = list(motivos)
+        coreqs_simultaneos: list[str] = []
+
+        if cod in aprovadas:
+            status = "aprovada"
+            motivos = []
+        elif cod in cursando:
+            status = "cursando"
+            motivos = []
+        else:
+            for c in ob.get("coreqs") or []:
+                if c in aprovadas or c in cursando:
+                    continue
+                c_ob = by_code.get(c)
+                c_ok = prereq_ok_map[c][0] if c_ob else False
+                if c_ok:
+                    coreqs_simultaneos.append(c)
+                else:
+                    motivos.append(f"Co-requisito bloqueado: {c}")
+            status = "liberada" if (ok_pr and not motivos) else "bloqueada"
+
+        nodes.append(
+            {
+                "codigo": cod,
+                "nome": ob["nome"],
+                "curso": ob["curso"],
+                "periodo_sugerido": int(ob["periodo_sugerido"]),
+                "creditos": float(ob["creditos"]),
+                "obrigatoria": bool(ob["obrigatoria"]),
+                "prereqs": list(ob.get("prereqs") or []),
+                "coreqs": list(ob.get("coreqs") or []),
+                "min_creditos": float(ob.get("min_creditos") or 0.0),
+                "status_manual": ob.get("status_manual") or "",
+                "status": status,
+                "pendente": status in ("liberada", "bloqueada"),
+                "motivos_bloqueio": motivos,
+                "coreqs_simultaneos": coreqs_simultaneos,
+                "nivel_topologico": int(level.get(cod, 0)),
+                "desbloqueia": sorted(adj_prereq.get(cod, [])),
+                "cadeia_impacto": _count_descendants(cod),
+                "ofertada_no_periodo": cod in ofertados_set,
+                "na_grade_atual": cod in grade_set,
+            }
+        )
+
+    nodes.sort(key=lambda n: (n["periodo_sugerido"], n["nivel_topologico"], n["codigo"]))
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "ciclos": ciclos,
+        "creditos_integralizados": round(creditos_integralizados, 2),
+        "aprovadas": sorted(aprovadas),
+        "cursando": sorted(cursando),
+    }
+
+
+def construir_grafo_prereqs(
+    obrigatorias: list[dict[str, Any]],
+    historico: list[dict[str, Any]] | None = None,
+    *,
+    codigos_grade_atual: set[str] | None = None,
+    codigos_ofertados: set[str] | None = None,
+    filtro_curso: str | None = None,
+    filtro_status: str | None = None,
+) -> dict[str, Any]:
+    """Constrói grafo topológico completo com filtros opcionais e resumo por status."""
+    full = _resolver_estados_e_grafo(
+        obrigatorias,
+        historico,
+        codigos_grade_atual=codigos_grade_atual,
+        codigos_ofertados=codigos_ofertados,
+    )
+    all_nodes = full["nodes"]
+    cursos_disponiveis = sorted({n["curso"] for n in all_nodes if n.get("curso")})
+
+    nodes = all_nodes
+    if filtro_curso:
+        fc = filtro_curso.strip().lower()
+        nodes = [n for n in nodes if fc in n["curso"].lower()]
+    if filtro_status:
+        fs = filtro_status.strip().lower()
+        if fs == "pendente":
+            nodes = [n for n in nodes if n["pendente"]]
+        else:
+            nodes = [n for n in nodes if n["status"] == fs]
+
+    visible_codes = {n["codigo"] for n in nodes}
+    edges = [
+        e for e in full["edges"] if e["from"] in visible_codes and e["to"] in visible_codes
+    ]
+
+    contagem = {"aprovada": 0, "cursando": 0, "liberada": 0, "bloqueada": 0}
+    total_creditos_obrig = 0.0
+    creditos_concluidos_obrig = 0.0
+    for n in all_nodes:
+        contagem[n["status"]] = contagem.get(n["status"], 0) + 1
+        if n["obrigatoria"]:
+            total_creditos_obrig += n["creditos"]
+            if n["status"] == "aprovada":
+                creditos_concluidos_obrig += n["creditos"]
+
+    niveis: dict[int, list[str]] = {}
+    for n in nodes:
+        niveis.setdefault(n["nivel_topologico"], []).append(n["codigo"])
+
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "niveis": [
+            {"nivel": lvl, "codigos": cods} for lvl, cods in sorted(niveis.items())
+        ],
+        "ciclos": full["ciclos"],
+        "cursos": cursos_disponiveis,
+        "resumo": {
+            "total": len(all_nodes),
+            "visiveis": len(nodes),
+            "aprovadas": contagem["aprovada"],
+            "cursando": contagem["cursando"],
+            "liberadas": contagem["liberada"],
+            "bloqueadas": contagem["bloqueada"],
+            "pendentes": contagem["liberada"] + contagem["bloqueada"],
+            "creditos_integralizados": full["creditos_integralizados"],
+            "creditos_obrigatorias_total": round(total_creditos_obrig, 2),
+            "creditos_obrigatorias_concluidos": round(creditos_concluidos_obrig, 2),
+        },
+    }
+
+
+def verificar_prereqs_grade(
+    turmas: list[dict[str, Any]],
+    obrigatorias: list[dict[str, Any]],
+    historico: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Retorna alertas caso alguma disciplina na grade tenha pré-requisito não cumprido."""
+    if not turmas or not obrigatorias:
+        return []
+    codigos_na_grade = {
+        str(t.get("codigo_disciplina") or "").strip().upper()
+        for t in turmas
+        if t.get("codigo_disciplina")
+    }
+    full = _resolver_estados_e_grafo(obrigatorias, historico)
+    aprovadas = set(full["aprovadas"])
+    cursando = set(full["cursando"]) | codigos_na_grade
+    creditos_int = float(full["creditos_integralizados"])
+    by_code = {n["codigo"]: n for n in full["nodes"]}
+
+    alertas: list[dict[str, Any]] = []
+    for cod in sorted(codigos_na_grade):
+        node = by_code.get(cod)
+        if not node or cod in aprovadas:
+            continue
+        faltando = [p for p in node["prereqs"] if p not in aprovadas]
+        if faltando:
+            alertas.append(
+                {
+                    "nivel": "error",
+                    "tipo": "prereq_pendente",
+                    "codigo": cod,
+                    "mensagem": (
+                        f"{cod} ({node['nome']}): pré-requisito(s) não cumprido(s): "
+                        f"{', '.join(faltando)}."
+                    ),
+                }
+            )
+        min_c = float(node.get("min_creditos") or 0.0)
+        if min_c > 0 and creditos_int < min_c:
+            alertas.append(
+                {
+                    "nivel": "warn",
+                    "tipo": "prereq_creditos",
+                    "codigo": cod,
+                    "mensagem": (
+                        f"{cod} exige {min_c:g} créditos integralizados "
+                        f"(atual: {creditos_int:g})."
+                    ),
+                }
+            )
+        coreq_faltando = [c for c in node["coreqs"] if c not in aprovadas and c not in cursando]
+        if coreq_faltando:
+            alertas.append(
+                {
+                    "nivel": "warn",
+                    "tipo": "coreq_pendente",
+                    "codigo": cod,
+                    "mensagem": (
+                        f"{cod}: co-requisito(s) ausente(s) na grade/histórico: "
+                        f"{', '.join(coreq_faltando)}."
+                    ),
+                }
+            )
+    return alertas
+
+
+# ---- Importadores flexíveis (JSON, CSV, Planilha/Tabela UFJF/DCC) ----
+
+
+def parse_prereqs_json(raw: Any) -> list[dict[str, Any]]:
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if isinstance(data, dict):
+        items = (
+            data.get("obrigatorias")
+            or data.get("disciplinas")
+            or data.get("nodes")
+            or data.get("itens")
+            or []
+        )
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise ValueError("JSON de obrigatórias deve ser uma lista ou objeto com 'obrigatorias'.")
+    return [normalizar_obrigatoria(it) for it in items]
+
+
+def parse_prereqs_csv(raw_text: str) -> list[dict[str, Any]]:
+    text = str(raw_text or "").lstrip("\ufeff").strip()
+    if not text:
+        return []
+    first = text.splitlines()[0]
+    if "\t" in first:
+        delimiter = "\t"
+    elif first.count(";") > first.count(","):
+        delimiter = ";"
+    else:
+        delimiter = ","
+    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+    if not reader.fieldnames:
+        raise ValueError("CSV vazio ou sem cabeçalho.")
+
+    items: list[dict[str, Any]] = []
+    for row in reader:
+        norm_row = {
+            str(k or "").strip().lower().replace("-", "_").replace(" ", "_"): (
+                v.strip() if isinstance(v, str) else v
+            )
+            for k, v in row.items()
+            if k is not None
+        }
+        if not any(norm_row.values()):
+            continue
+        # Normaliza nomes comuns em planilhas UFJF/SIGA
+        mapped: dict[str, Any] = dict(norm_row)
+        for alias in ("código", "cod_disciplina", "código_disciplina"):
+            if alias in norm_row and not mapped.get("codigo"):
+                mapped["codigo"] = norm_row[alias]
+        for alias in ("período", "periodo_sugerido", "semestre", "etapa"):
+            if alias in norm_row and not mapped.get("periodo_sugerido"):
+                mapped["periodo_sugerido"] = norm_row[alias]
+        for alias in ("créditos", "cr", "cred"):
+            if alias in norm_row and not mapped.get("creditos"):
+                mapped["creditos"] = norm_row[alias]
+        for alias in ("pré_requisitos", "pre_requisitos", "prerequisitos", "pré-requisitos"):
+            if alias in norm_row and "prereqs" not in mapped:
+                mapped["prereqs"] = norm_row[alias]
+        for alias in ("co_requisitos", "corequisitos", "co-requisitos"):
+            if alias in norm_row and "coreqs" not in mapped:
+                mapped["coreqs"] = norm_row[alias]
+        items.append(normalizar_obrigatoria(mapped))
+    return items
+
+
+def parse_planilha_ufjf(raw_text: str, *, curso_padrao: str = "UFJF") -> list[dict[str, Any]]:
+    """Parser tolerante para tabelas copiadas do site da UFJF / SIGA / DCC.
+
+    Suporta:
+    - Cabeçalhos de período ("1º Período", "2° Semestre")
+    - Linhas tabuladas (TSV) ou separadas por '|' / ';' / ' - '
+    - Rótulos inline como "Pré-req: MAT154, MAT155", "Co-req: DCC119", "60h" ou "4 cr"
+    """
+    text = str(raw_text or "").lstrip("\ufeff").strip()
+    if not text:
+        return []
+
+    # Se a primeira linha parecer cabeçalho CSV/TSV estruturado, delega para parse_prereqs_csv
+    first_low = text.splitlines()[0].lower()
+    if any(k in first_low for k in ("codigo", "código")) and any(
+        sep in first_low for sep in ("\t", ";", ",")
+    ):
+        return parse_prereqs_csv(text)
+
+    periodo_atual = 1
+    items: list[dict[str, Any]] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_per = _PERIODO_HEADING_RE.match(line)
+        if m_per and not _CODE_TOKEN_RE.search(line):
+            periodo_atual = max(1, min(12, int(m_per.group(1))))
+            continue
+
+        codes_in_line = _CODE_TOKEN_RE.findall(line.upper())
+        if not codes_in_line:
+            continue
+
+        # Detecta colunas por TAB ou PIPE
+        if "\t" in line or "|" in line:
+            sep = "\t" if "\t" in line else "|"
+            cols = [c.strip() for c in line.split(sep) if c.strip() != "" or sep == "\t"]
+            # Encontra coluna com código
+            cod_idx = -1
+            codigo = ""
+            for idx, col in enumerate(cols):
+                found = _CODE_TOKEN_RE.findall(col.upper())
+                if found:
+                    cod_idx = idx
+                    codigo = found[0]
+                    break
+            if not codigo:
+                continue
+
+            # Período antes do código (se houver número isolado)
+            per_item = periodo_atual
+            if cod_idx > 0:
+                m_num = re.search(r"\d+", cols[0])
+                if m_num:
+                    per_item = max(1, min(12, int(m_num.group(0))))
+
+            nome = cols[cod_idx + 1] if cod_idx + 1 < len(cols) else codigo
+            rest_cols = cols[cod_idx + 2 :]
+            creditos = 4.0
+            prereqs: list[str] = []
+            coreqs: list[str] = []
+            min_cred = 0.0
+
+            for col in rest_cols:
+                low = col.lower()
+                m_ch = re.match(r"^\s*(\d+)\s*h(?:oras?)?\s*$", low)
+                m_cr = re.match(r"^\s*(\d+(?:[.,]\d+)?)\s*(?:cr(?:[eé]ditos?)?)?\s*$", low)
+                if m_ch:
+                    creditos = round(int(m_ch.group(1)) / 15.0, 2)
+                elif m_cr and float(m_cr.group(1).replace(",", ".")) <= 12:
+                    creditos = float(m_cr.group(1).replace(",", "."))
+                elif "co-req" in low or "coreq" in low:
+                    coreqs.extend(_parse_code_list(col, exclude=codigo))
+                elif "crédito" in low or "credito" in low:
+                    m_mc = re.search(r"\d+", col)
+                    if m_mc:
+                        min_cred = float(m_mc.group(0))
+                else:
+                    prereqs.extend(_parse_code_list(col, exclude=codigo))
+
+            items.append(
+                normalizar_obrigatoria(
+                    {
+                        "codigo": codigo,
+                        "nome": nome or codigo,
+                        "curso": curso_padrao,
+                        "periodo_sugerido": per_item,
+                        "creditos": creditos,
+                        "prereqs": prereqs,
+                        "coreqs": coreqs,
+                        "min_creditos": min_cred,
+                    }
+                )
+            )
+            continue
+
+        # Linha livre: "MAT156 - Cálculo II (60h) - Pré-req: MAT154, MAT155; Co-req: MAT158"
+        codigo = codes_in_line[0]
+        after_code = line[line.upper().find(codigo) + len(codigo) :].strip(" -–—:\t")
+
+        prereqs = []
+        coreqs = []
+        min_cred = 0.0
+        creditos = 4.0
+
+        m_co = re.search(r"co[\s-]*req(?:uisitos?)?\s*[:=]?\s*([^;|\n]+)", after_code, re.I)
+        if m_co:
+            coreqs = _parse_code_list(m_co.group(1), exclude=codigo)
+            after_code = after_code[: m_co.start()] + " " + after_code[m_co.end() :]
+
+        m_pr = re.search(r"pr[eé][\s-]*req(?:uisitos?)?\s*[:=]?\s*([^;|\n]+)", after_code, re.I)
+        if m_pr:
+            prereqs = _parse_code_list(m_pr.group(1), exclude=codigo)
+            after_code = after_code[: m_pr.start()] + " " + after_code[m_pr.end() :]
+
+        m_mc = re.search(r"(\d+)\s*cr[eé]ditos?\s*m[ií]n", after_code, re.I)
+        if m_mc:
+            min_cred = float(m_mc.group(1))
+            after_code = after_code[: m_mc.start()] + " " + after_code[m_mc.end() :]
+
+        m_ch = re.search(r"\(?\s*(\d{2,3})\s*h(?:oras?)?\s*\)?", after_code, re.I)
+        if m_ch:
+            creditos = round(int(m_ch.group(1)) / 15.0, 2)
+            after_code = after_code[: m_ch.start()] + " " + after_code[m_ch.end() :]
+
+        nome = re.sub(r"\s+", " ", after_code).strip(" -–—;:,()") or codigo
+        items.append(
+            normalizar_obrigatoria(
+                {
+                    "codigo": codigo,
+                    "nome": nome,
+                    "curso": curso_padrao,
+                    "periodo_sugerido": periodo_atual,
+                    "creditos": creditos,
+                    "prereqs": prereqs,
+                    "coreqs": coreqs,
+                    "min_creditos": min_cred,
+                }
+            )
+        )
+
+    return items
+
+
+def importar_prereqs_auto(
+    conteudo: Any,
+    *,
+    formato: str = "auto",
+    curso_padrao: str = "UFJF",
+) -> list[dict[str, Any]]:
+    """Detecta automaticamente JSON, CSV ou planilha/texto UFJF e normaliza."""
+    fmt = str(formato or "auto").strip().lower()
+    if fmt == "json" or isinstance(conteudo, (list, dict)):
+        return parse_prereqs_json(conteudo)
+    text = str(conteudo or "").strip()
+    if not text:
+        return []
+    if fmt == "auto" and (text.startswith("{") or text.startswith("[")):
+        return parse_prereqs_json(text)
+    if fmt == "csv":
+        return parse_prereqs_csv(text)
+    if fmt in ("ufjf", "planilha", "tabela", "dcc"):
+        return parse_planilha_ufjf(text, curso_padrao=curso_padrao)
+    # Auto fallback: tenta planilha UFJF (que já delega CSV/TSV com cabeçalho)
+    return parse_planilha_ufjf(text, curso_padrao=curso_padrao)
+
+
+# ---- Persistência SQLite ----
+
+
+def _row_to_obrigatoria(row: Any) -> dict[str, Any]:
+    return {
+        "codigo": row["codigo"],
+        "nome": row["nome"],
+        "curso": row["curso"],
+        "periodo_sugerido": int(row["periodo_sugerido"]),
+        "creditos": float(row["creditos"]),
+        "obrigatoria": bool(row["obrigatoria"]),
+        "prereqs": json.loads(row["prereqs_json"] or "[]"),
+        "coreqs": json.loads(row["coreqs_json"] or "[]"),
+        "min_creditos": float(row["min_creditos"] or 0.0),
+        "status_manual": row["status_manual"] or "",
+        "atualizado_em": row["atualizado_em"],
+    }
+
+
+def listar_obrigatorias_db(db: GradeDB) -> list[dict[str, Any]]:
+    rows = db.conn.execute(
+        """
+        SELECT codigo, nome, curso, periodo_sugerido, creditos, obrigatoria,
+               prereqs_json, coreqs_json, min_creditos, status_manual, atualizado_em
+        FROM obrigatorias_curso
+        ORDER BY periodo_sugerido ASC, codigo ASC
+        """
+    ).fetchall()
+    return [_row_to_obrigatoria(r) for r in rows]
+
+
+def salvar_obrigatoria_db(db: GradeDB, raw: dict[str, Any]) -> dict[str, Any]:
+    item = normalizar_obrigatoria(raw)
+    now = _now_iso()
+    with db._lock, db.conn:
+        db.conn.execute(
+            """
+            INSERT INTO obrigatorias_curso (
+                codigo, nome, curso, periodo_sugerido, creditos, obrigatoria,
+                prereqs_json, coreqs_json, min_creditos, status_manual, atualizado_em
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(codigo) DO UPDATE SET
+                nome = excluded.nome,
+                curso = excluded.curso,
+                periodo_sugerido = excluded.periodo_sugerido,
+                creditos = excluded.creditos,
+                obrigatoria = excluded.obrigatoria,
+                prereqs_json = excluded.prereqs_json,
+                coreqs_json = excluded.coreqs_json,
+                min_creditos = excluded.min_creditos,
+                status_manual = excluded.status_manual,
+                atualizado_em = excluded.atualizado_em
+            """,
+            (
+                item["codigo"],
+                item["nome"],
+                item["curso"],
+                item["periodo_sugerido"],
+                item["creditos"],
+                1 if item["obrigatoria"] else 0,
+                json.dumps(item["prereqs"], ensure_ascii=False),
+                json.dumps(item["coreqs"], ensure_ascii=False),
+                item["min_creditos"],
+                item["status_manual"],
+                now,
+            ),
+        )
+        row = db.conn.execute(
+            "SELECT * FROM obrigatorias_curso WHERE codigo = ?", (item["codigo"],)
+        ).fetchone()
+    assert row is not None
+    return _row_to_obrigatoria(row)
+
+
+def atualizar_obrigatoria_db(
+    db: GradeDB, codigo: str, patch: dict[str, Any]
+) -> dict[str, Any] | None:
+    cod_up = str(codigo or "").strip().upper()
+    row = db.conn.execute(
+        "SELECT * FROM obrigatorias_curso WHERE codigo = ?", (cod_up,)
+    ).fetchone()
+    if not row:
+        return None
+    current = _row_to_obrigatoria(row)
+    merged = {**current, **patch, "codigo": cod_up}
+    if "status" in patch and "status_manual" not in patch:
+        merged["status_manual"] = patch["status"]
+    return salvar_obrigatoria_db(db, merged)
+
+
+def deletar_obrigatoria_db(db: GradeDB, codigo: str) -> bool:
+    cod_up = str(codigo or "").strip().upper()
+    with db._lock, db.conn:
+        cur = db.conn.execute(
+            "DELETE FROM obrigatorias_curso WHERE codigo = ?", (cod_up,)
+        )
+        return cur.rowcount > 0
+
+
+def importar_obrigatorias_db(
+    db: GradeDB,
+    itens: list[dict[str, Any]],
+    *,
+    modo: str = "merge",
+) -> int:
+    normalized = [normalizar_obrigatoria(it) for it in itens]
+    now = _now_iso()
+    with db._lock, db.conn:
+        if modo == "replace":
+            db.conn.execute("DELETE FROM obrigatorias_curso")
+        db.conn.executemany(
+            """
+            INSERT INTO obrigatorias_curso (
+                codigo, nome, curso, periodo_sugerido, creditos, obrigatoria,
+                prereqs_json, coreqs_json, min_creditos, status_manual, atualizado_em
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(codigo) DO UPDATE SET
+                nome = excluded.nome,
+                curso = excluded.curso,
+                periodo_sugerido = excluded.periodo_sugerido,
+                creditos = excluded.creditos,
+                obrigatoria = excluded.obrigatoria,
+                prereqs_json = excluded.prereqs_json,
+                coreqs_json = excluded.coreqs_json,
+                min_creditos = excluded.min_creditos,
+                status_manual = excluded.status_manual,
+                atualizado_em = excluded.atualizado_em
+            """,
+            [
+                (
+                    it["codigo"],
+                    it["nome"],
+                    it["curso"],
+                    it["periodo_sugerido"],
+                    it["creditos"],
+                    1 if it["obrigatoria"] else 0,
+                    json.dumps(it["prereqs"], ensure_ascii=False),
+                    json.dumps(it["coreqs"], ensure_ascii=False),
+                    it["min_creditos"],
+                    it["status_manual"],
+                    now,
+                )
+                for it in normalized
+            ],
+        )
+    return len(normalized)
+
+
+def seed_catalogo_inicial_db(db: GradeDB, *, force: bool = False) -> int:
+    """Popula o catálogo inicial BCX/Estatística/DCC se vazio (ou se force=True)."""
+    count = int(db.conn.execute("SELECT COUNT(*) FROM obrigatorias_curso").fetchone()[0])
+    if count > 0 and not force:
+        return 0
+    return importar_obrigatorias_db(
+        db,
+        CATALOGO_INICIAL_UFJF,
+        modo="replace" if force else "merge",
+    )

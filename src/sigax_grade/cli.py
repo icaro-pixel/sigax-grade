@@ -105,6 +105,8 @@ def _cmd_extract(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    if not (0 <= args.port <= 65535):
+        raise ValueError(f"Porta inválida: {args.port}. Use um valor entre 0 e 65535.")
     web_dir = Path(args.web_dir) if args.web_dir else _default_web_dir()
     with GradeDB(args.db) as db:
         server = create_server(
@@ -177,7 +179,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ValueError, PermissionError, LookupError, FileNotFoundError, RuntimeError) as exc:
+    except (
+        ValueError,
+        PermissionError,
+        LookupError,
+        FileNotFoundError,
+        RuntimeError,
+        OSError,
+    ) as exc:
         sys.stderr.write(f"Erro: {exc}\n")
         return 1
 

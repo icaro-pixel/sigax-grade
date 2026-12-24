@@ -976,8 +976,9 @@
         </div>
         <div class="group">
           <button class="sm primary" id="btn-pr-new">+ Nova Disciplina</button>
+          <button class="sm" id="btn-pr-seed-ufjf" title="Carregar catálogo validado UFJF/DCC (BCX, Estatística e CC — 54 disciplinas)" style="border-color:rgba(124,58,237,.55);color:#ddd6fe">Carregar Catálogo UFJF/DCC (54)</button>
           <button class="sm" id="btn-pr-import-toggle">Importar JSON / CSV / UFJF</button>
-          <button class="sm" id="btn-pr-seed" title="Restaurar catálogo padrão BCX/Estatística/DCC">Catálogo BCX/DCC</button>
+          <button class="sm" id="btn-pr-seed" title="Restaurar catálogo inicial reduzido (25 disciplinas)">Catálogo Base</button>
         </div>
       </div>
 
@@ -1052,7 +1053,7 @@
               <span><i class="leg-dot" style="background:#7c3aed"></i>Cursando</span>
               <span><i class="leg-dot" style="background:#06b6d4"></i>Liberada</span>
               <span><i class="leg-dot" style="background:#ef4444"></i>Bloqueada</span>
-              <span class="muted">─── Pré-req · - - Co-req</span>
+              <span class="muted">─── Pré-req · ··· OU · - - Co-req · ⚠ SIGA</span>
             </div>
           </div>
           <div id="prereqs-ciclos"></div>
@@ -2335,7 +2336,14 @@
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(n);
       }
-      const colKeys = [...groups.keys()].sort((a, b) => a - b);
+      const colKeys = [...groups.keys()].sort((a, b) => {
+        if (mode !== "topologico") {
+          const ka = a <= 0 ? 99 : a;
+          const kb = b <= 0 ? 99 : b;
+          return ka - kb;
+        }
+        return a - b;
+      });
       const colW = 215, colGap = 56, nodeW = 192, nodeH = 74, rowGap = 18, padX = 24, padY = 48;
       const maxRows = Math.max(1, ...colKeys.map(k => groups.get(k).length));
       const svgW = Math.max(820, padX * 2 + colKeys.length * colW + (colKeys.length - 1) * colGap);
@@ -2345,7 +2353,7 @@
       let colsHeader = "";
       colKeys.forEach((k, cIdx) => {
         const x = padX + cIdx * (colW + colGap);
-        const label = mode === "topologico" ? `Nível ${k}` : `${k}º Período`;
+        const label = mode === "topologico" ? `Nível ${k}` : (k <= 0 ? "A confirmar" : `${k}º Período`);
         colsHeader += `<text x="${x + nodeW / 2}" y="26" text-anchor="middle" fill="#8f9ab6" font-size="12" font-weight="600">${escapeHtml(label)}</text>`;
         colsHeader += `<line x1="${x}" y1="34" x2="${x + nodeW}" y2="34" stroke="#27304a" stroke-width="1" />`;
         groups.get(k).forEach((n, rIdx) => {
@@ -2371,7 +2379,7 @@
           pathD = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
         }
         const stroke = isCoreq ? "#f59e0b" : (e.satisfeita ? "#10b981" : "#5b6485");
-        const dash = isCoreq ? 'stroke-dasharray="5,4"' : "";
+        const dash = isCoreq ? 'stroke-dasharray="5,4"' : (e.alternativo ? 'stroke-dasharray="2,3"' : "");
         const marker = isCoreq ? "url(#arr-warn)" : (e.satisfeita ? "url(#arr-ok)" : "url(#arr-muted)");
         return `<path class="svg-edge" data-from="${escapeHtml(e.from)}" data-to="${escapeHtml(e.to)}" d="${pathD}" fill="none" stroke="${stroke}" stroke-width="1.7" ${dash} marker-end="${marker}" opacity="0.78" />`;
       }).join("");
@@ -2383,11 +2391,16 @@
         const titleShort = n.nome.length > 24 ? `${n.nome.slice(0, 23)}…` : n.nome;
         const extra = n.min_creditos > 0 ? ` · ≥${n.min_creditos}cr` : "";
         const ofertBadge = n.ofertada_no_periodo ? `<circle cx="${nodeW - 13}" cy="15" r="4.5" fill="#10b981"><title>Ofertada no período atual</title></circle>` : "";
+        const sigaBadgeX = n.ofertada_no_periodo ? nodeW - 58 : nodeW - 46;
+        const sigaBadge = n.requer_confirmacao_siga
+          ? `<g transform="translate(${sigaBadgeX}, 8)"><rect width="34" height="14" rx="4" fill="rgba(245,158,11,0.18)" stroke="rgba(245,158,11,0.55)" stroke-width="0.9"/><text x="17" y="10.2" text-anchor="middle" fill="#fbbf24" font-size="8.5" font-weight="600">SIGA</text><title>Confirmar detalhes/grade no SIGA</title></g>`
+          : "";
         return `
           <g class="svg-node" data-code="${escapeHtml(n.codigo)}" transform="translate(${p.x}, ${p.y})">
             <rect class="node-box" width="${nodeW}" height="${nodeH}" rx="10" fill="${st.fill}" stroke="${isSel ? "#f4f6fb" : st.stroke}" stroke-width="${isSel ? 2.6 : 1.5}" />
             <rect width="5" height="${nodeH}" rx="2.5" fill="${st.stroke}" />
             <text x="14" y="21" fill="#f4f6fb" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">${escapeHtml(n.codigo)}</text>
+            ${sigaBadge}
             ${ofertBadge}
             <text x="14" y="40" fill="#d7def0" font-size="11.5">${escapeHtml(titleShort)}</text>
             <text x="14" y="59" fill="#8f9ab6" font-size="10.2">${n.creditos} cr · ${st.label}${extra}${n.cadeia_impacto ? ` · ↳${n.cadeia_impacto}` : ""}</text>
@@ -2441,15 +2454,26 @@
         ? `<div class="alert" style="margin:0">${n.motivos_bloqueio.map(escapeHtml).join("<br>")}</div>` : "";
       const coreqNote = (n.coreqs_simultaneos || []).length
         ? `<div class="alert warn" style="margin:0">Requer matrícula simultânea em: <b>${escapeHtml(n.coreqs_simultaneos.join(", "))}</b></div>` : "";
+      const sigaNote = n.requer_confirmacao_siga
+        ? `<div class="alert warn" style="margin:0;font-size:0.8rem"><b>⚠ Confirmar no SIGA:</b> ${escapeHtml(n.observacao || "Variação entre grades ou dados parciais nas páginas públicas — valide no SIGA/CDARA.")}</div>`
+        : (n.observacao ? `<div class="muted" style="font-size:0.8rem">${escapeHtml(n.observacao)}</div>` : "");
+      const periodoLabel = n.periodo_sugerido > 0 ? `${n.periodo_sugerido}º período` : "Período a confirmar";
+      const prereqsDisplay = n.prereqs_texto || (Array.isArray(n.prereqs) && n.prereqs.length ? n.prereqs.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(", ") : "Nenhum");
+      const fonteHtml = n.fonte && /^https?:\/\//i.test(n.fonte)
+        ? `<div><b>Fonte:</b> <a href="${escapeHtml(n.fonte)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-bright)">Portal UFJF</a></div>` : "";
 
       box.innerHTML = `
         <h3>
           <span><span class="code">${escapeHtml(n.codigo)}</span></span>
-          <span class="badge ${st.badge}">${st.label}</span>
+          <span class="group" style="gap:6px">
+            ${n.requer_confirmacao_siga ? '<span class="badge warn" title="Confirmar no SIGA/CDARA">⚠ SIGA</span>' : ""}
+            <span class="badge ${st.badge}">${st.label}</span>
+          </span>
         </h3>
         <div style="font-weight:600;font-size:0.98rem">${escapeHtml(n.nome)}</div>
-        <div class="muted">${escapeHtml(n.curso)} · ${n.periodo_sugerido}º período · ${n.creditos} créditos · Nível topológico ${n.nivel_topologico}</div>
+        <div class="muted">${escapeHtml(n.curso)} · ${periodoLabel} · ${n.creditos} créditos · Nível topológico ${n.nivel_topologico}</div>
         ${n.ofertada_no_periodo ? '<div class="badge ok" style="width:fit-content">● Ofertada neste período no banco</div>' : '<div class="muted">Sem turmas carregadas no período atual</div>'}
+        ${sigaNote}
         ${motivosHtml}
         ${coreqNote}
 
@@ -2463,10 +2487,11 @@
         </div>
 
         <div class="turma-mini">
-          <div><b>Pré-requisitos:</b> ${n.prereqs.length ? escapeHtml(n.prereqs.join(", ")) : "Nenhum"}</div>
+          <div><b>Pré-requisitos:</b> ${escapeHtml(prereqsDisplay)}</div>
           <div><b>Co-requisitos:</b> ${n.coreqs.length ? escapeHtml(n.coreqs.join(", ")) : "Nenhum"}</div>
           <div><b>Créditos mínimos:</b> ${n.min_creditos || 0}</div>
           <div><b>Desbloqueia direto:</b> ${n.desbloqueia.length ? escapeHtml(n.desbloqueia.join(", ")) : "Nenhuma"} (${n.cadeia_impacto} na cadeia)</div>
+          ${fonteHtml}
         </div>
 
         <div class="group">
@@ -2521,7 +2546,10 @@
       document.getElementById("pr-f-curso").value = existing ? existing.curso : "BCX / Estatística";
       document.getElementById("pr-f-periodo").value = existing ? existing.periodo_sugerido : 1;
       document.getElementById("pr-f-creditos").value = existing ? existing.creditos : 4;
-      document.getElementById("pr-f-prereqs").value = existing ? (existing.prereqs || []).join(", ") : "";
+      const rawPr = existing ? (existing.prereqs || []) : [];
+      document.getElementById("pr-f-prereqs").value = rawPr.some(x => typeof x !== "string")
+        ? JSON.stringify(rawPr)
+        : rawPr.join(", ");
       document.getElementById("pr-f-coreqs").value = existing ? (existing.coreqs || []).join(", ") : "";
       document.getElementById("pr-f-mincred").value = existing ? (existing.min_creditos || 0) : 0;
       document.getElementById("pr-f-status").value = existing ? (existing.status_manual || "") : "";
@@ -3041,11 +3069,23 @@
           showToast(`${res.importados} disciplina(s) importada(s)!`);
         } catch (err) { showToast(`Erro na importação: ${err.message}`); }
       });
+      document.getElementById("btn-pr-seed-ufjf").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/prereqs/seed", {
+            method: "POST",
+            body: JSON.stringify({ catalogo: "ufjf_dcc", modo: "replace", force: true }),
+          });
+          selectedPrereqCode = null;
+          await loadPrereqs();
+          showToast(`Catálogo UFJF/DCC carregado (${res.importados} disciplinas).`);
+        } catch (err) { showToast(`Erro ao carregar catálogo: ${err.message}`); }
+      });
       document.getElementById("btn-pr-seed").addEventListener("click", async () => {
-        if (!confirm("Restaurar catálogo inicial BCX / Estatística / DCC da UFJF?")) return;
-        const res = await api("/api/prereqs/seed", { method: "POST", body: JSON.stringify({ force: true }) });
+        if (!confirm("Restaurar catálogo inicial reduzido (25 disciplinas)?")) return;
+        const res = await api("/api/prereqs/seed", { method: "POST", body: JSON.stringify({ catalogo: "inicial", force: true }) });
+        selectedPrereqCode = null;
         await loadPrereqs();
-        showToast(`Catálogo UFJF restaurado (${res.importados} disciplinas).`);
+        showToast(`Catálogo base restaurado (${res.importados} disciplinas).`);
       });
 
       // Eventos IRA

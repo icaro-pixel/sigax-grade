@@ -9,6 +9,7 @@ from sigax_grade.ira import salvar_item_historico_db
 from sigax_grade.prereqs import (
     CATALOGO_INICIAL_UFJF,
     atualizar_obrigatoria_db,
+    carregar_catalogo_ufjf_dcc,
     construir_grafo_prereqs,
     deletar_obrigatoria_db,
     importar_obrigatorias_db,
@@ -19,6 +20,7 @@ from sigax_grade.prereqs import (
     parse_prereqs_json,
     salvar_obrigatoria_db,
     seed_catalogo_inicial_db,
+    seed_catalogo_ufjf_dcc_db,
     verificar_prereqs_grade,
 )
 
@@ -204,3 +206,74 @@ def test_persistencia_sqlite_seed_crud_e_integracao_historico(tmp_path: Path) ->
             db, [{"codigo": "NEW001", "nome": "Nova", "creditos": 4}], modo="replace"
         ) == 1
         assert [r["codigo"] for r in listar_obrigatorias_db(db)] == ["NEW001"]
+
+
+def test_catalogo_ufjf_dcc_54_e_prereqs_compostos_or_and(tmp_path: Path) -> None:
+    itens = carregar_catalogo_ufjf_dcc()
+    assert len(itens) == 54
+
+    with GradeDB(tmp_path / "ufjf_dcc.db") as db:
+        importados = seed_catalogo_ufjf_dcc_db(db, modo="replace")
+        assert importados == 54
+        salvas = listar_obrigatorias_db(db)
+        assert len(salvas) == 54
+
+        # 1. Sem histórico: DCC013 bloqueada com expressão (DCC119 + DCC120) OU DCC199
+        g0 = construir_grafo_prereqs(salvas, [])
+        by0 = {n["codigo"]: n for n in g0["nodes"]}
+        assert g0["resumo"]["total"] == 54
+        assert g0["resumo"]["requer_confirmacao_siga"] > 0
+        assert by0["DCC013"]["status"] == "bloqueada"
+        assert by0["DCC013"]["requer_confirmacao_siga"] is True
+        assert "DCC199" in by0["DCC013"]["prereqs_texto"]
+        assert "OU" in by0["DCC013"]["prereqs_texto"]
+        assert "DCC-CC" in by0["DCC013"]["cursos"]
+        assert by0["DCC059"]["periodo_sugerido"] == 0
+        assert g0["ciclos"] == []
+
+        def _aprov(cod: str, cred: int = 4, nota: int = 85) -> dict[str, object]:
+            return {
+                "codigo": cod,
+                "creditos": cred,
+                "nota": nota,
+                "status": "aprovada",
+                "periodo": "2024.1",
+            }
+
+        # 2. Apenas DCC119 não libera DCC013 (falta DCC120 do ramo AND)
+        g1 = construir_grafo_prereqs(salvas, [_aprov("DCC119", 4, 80)])
+        assert {n["codigo"]: n for n in g1["nodes"]}["DCC013"]["status"] == "bloqueada"
+
+        # 3. DCC119 + DCC120 libera DCC013
+        g2 = construir_grafo_prereqs(salvas, [_aprov("DCC119", 4, 80), _aprov("DCC120", 2, 85)])
+        assert {n["codigo"]: n for n in g2["nodes"]}["DCC013"]["status"] == "liberada"
+
+        # 4. Apenas DCC199 (ramo OR alternativo) libera DCC013 e zera alerta na grade
+        h_or = [
+            _aprov("DCC199", 6, 90),
+            _aprov("EST077", 4, 82),
+            _aprov("DCC200", 4, 85),
+            _aprov("MAT143", 4, 80),
+            _aprov("DCC160", 4, 88),
+        ]
+        g3 = construir_grafo_prereqs(salvas, h_or)
+        by3 = {n["codigo"]: n for n in g3["nodes"]}
+        assert by3["DCC013"]["status"] == "liberada"
+        assert by3["EST053"]["status"] == "liberada"
+        assert by3["DCC063"]["status"] == "liberada"
+
+        alertas = verificar_prereqs_grade(
+            [
+                {"codigo_disciplina": "DCC013", "nome_disciplina": "Estrutura de Dados"},
+                {"codigo_disciplina": "EST053", "nome_disciplina": "Inferência II"},
+                {"codigo_disciplina": "DCC063", "nome_disciplina": "LFA"},
+            ],
+            salvas,
+            h_or,
+        )
+        assert alertas == []
+
+        # 5. Filtro por curso específico funciona com lista `cursos`
+        g_est = construir_grafo_prereqs(salvas, filtro_curso="ESTATISTICA-2024")
+        assert len(g_est["nodes"]) > 10
+        assert all("ESTATISTICA-2024" in n["cursos"] for n in g_est["nodes"])

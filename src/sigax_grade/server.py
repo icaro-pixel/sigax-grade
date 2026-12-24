@@ -38,6 +38,7 @@ from sigax_grade.prereqs import (
     listar_obrigatorias_db,
     salvar_obrigatoria_db,
     seed_catalogo_inicial_db,
+    seed_catalogo_ufjf_dcc_db,
     verificar_prereqs_grade,
 )
 from sigax_grade.solver import analisar_grade, parse_time_minutes, solve_grades
@@ -1042,11 +1043,23 @@ def create_server(
 
                 if path == "/api/prereqs/seed":
                     body = self._read_json_body()
+                    catalogo = str(body.get("catalogo") or "inicial").strip().lower()
                     force = bool(body.get("force", True))
-                    count = seed_catalogo_inicial_db(db, force=force)
+                    default_modo = "replace" if force else "merge"
+                    modo = str(body.get("modo") or default_modo).strip().lower()
+                    if modo not in ("merge", "replace"):
+                        raise ValueError("Modo inválido. Use 'merge' ou 'replace'.")
+                    if catalogo in ("ufjf_dcc", "ufjf-dcc", "dcc", "completo"):
+                        count = seed_catalogo_ufjf_dcc_db(db, modo=modo)
+                    else:
+                        count = seed_catalogo_inicial_db(db, force=force)
                     self._send_json(
                         HTTPStatus.OK,
-                        {"importados": count, "grafo": self._build_grafo_payload()},
+                        {
+                            "importados": count,
+                            "catalogo": catalogo,
+                            "grafo": self._build_grafo_payload(),
+                        },
                     )
                     return
 

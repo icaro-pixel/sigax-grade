@@ -642,6 +642,22 @@ def test_endpoints_ira_prereqs_analise_e_favoritos(tmp_path: Path) -> None:
                 )
                 == 400
             )
+
+            # 5. Seed 1-clique do catálogo validado UFJF/DCC (54 disciplinas)
+            st, seeded_ufjf = _http_json(
+                f"{base}/api/prereqs/seed",
+                method="POST",
+                payload={"catalogo": "ufjf_dcc", "modo": "replace"},
+            )
+            assert st == 200
+            assert seeded_ufjf["importados"] == 54
+            assert seeded_ufjf["grafo"]["resumo"]["total"] == 54
+            assert seeded_ufjf["grafo"]["resumo"]["requer_confirmacao_siga"] > 0
+            dcc013 = next(
+                n for n in seeded_ufjf["grafo"]["nodes"] if n["codigo"] == "DCC013"
+            )
+            assert dcc013["requer_confirmacao_siga"] is True
+            assert "OU" in dcc013["prereqs_texto"]
         finally:
             server.shutdown()
             server.server_close()

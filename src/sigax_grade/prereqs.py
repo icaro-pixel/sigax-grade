@@ -8,12 +8,14 @@ import json
 import re
 from collections import deque
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sigax_grade.db import GradeDB
 from sigax_grade.ira import calcular_ira
 
 STATUS_MANUAIS_VALIDOS = ("", "aprovada", "cursando", "pendente", "dispensada")
+CATALOGO_UFJF_DCC_PATH = Path(__file__).resolve().parent / "catalogos" / "catalogo_ufjf_dcc.json"
 
 # Catálogo inicial editável de disciplinas comuns do BCX, Estatística e DCC da UFJF.
 CATALOGO_INICIAL_UFJF: list[dict[str, Any]] = [
@@ -342,6 +344,169 @@ def _parse_code_list(raw: Any, *, exclude: str = "") -> list[str]:
     return out
 
 
+def _parse_prereq_item(raw: Any, *, exclude: str = "") -> str | dict[str, Any] | None:
+    ex = exclude.upper()
+    if isinstance(raw, dict):
+        op = str(raw.get("op") or "AND").strip().upper()
+        if op not in ("OR", "AND"):
+            raise ValueError(f"Operador de pré-requisito inválido: {op!r}. Use 'AND' ou 'OR'.")
+        raw_itens = raw.get("itens") if "itens" in raw else raw.get("items", [])
+        if not isinstance(raw_itens, list):
+            raw_itens = [raw_itens]
+        parsed_itens: list[str | dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for child in raw_itens:
+            parsed = _parse_prereq_item(child, exclude=ex)
+            if parsed is None:
+                continue
+            key = json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                parsed_itens.append(parsed)
+        if not parsed_itens:
+            return None
+        if len(parsed_itens) == 1:
+            return parsed_itens[0]
+        return {"op": op, "itens": parsed_itens}
+
+    codes = _parse_code_list(raw, exclude=ex)
+    if not codes:
+        return None
+    if len(codes) == 1:
+        return codes[0]
+    return {"op": "AND", "itens": codes}
+
+
+def _parse_prereq_list(raw: Any, *, exclude: str = "") -> list[str | dict[str, Any]]:
+    if raw is None or raw == "":
+        return []
+    ex = exclude.upper()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith(("[", "{")):
+            try:
+                raw = json.loads(text)
+            except json.JSONDecodeError:
+                return _parse_code_list(text, exclude=ex)
+        else:
+            return _parse_code_list(text, exclude=ex)
+
+    if isinstance(raw, dict):
+        parsed = _parse_prereq_item(raw, exclude=ex)
+        return [parsed] if parsed is not None else []
+
+    if isinstance(raw, list):
+        out: list[str | dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for entry in raw:
+            parsed = _parse_prereq_item(entry, exclude=ex)
+            if parsed is None:
+                continue
+            key = json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                out.append(parsed)
+        return out
+
+    return _parse_code_list(raw, exclude=ex)
+
+
+def _extract_prereq_edges_meta(
+    prereqs: list[Any], *, in_or: bool = False
+) -> list[tuple[str, bool]]:
+    """Extrai pares (codigo, alternativo_or) mantendo ordem e sem duplicar códigos."""
+    found: dict[str, bool] = {}
+
+    def _walk(node: Any, alt: bool) -> None:
+        if isinstance(node, str):
+            cod = node.strip().upper()
+            if not cod:
+                return
+            # Se aparecer em algum ramo obrigatório (alt=False), prevalece obrigatório.
+            found[cod] = found[cod] and alt if cod in found else alt
+        elif isinstance(node, dict):
+            op = str(node.get("op") or "AND").strip().upper()
+            child_alt = alt or (op == "OR")
+            for it in node.get("itens") or node.get("items") or []:
+                _walk(it, child_alt)
+
+    for item in prereqs or []:
+        _walk(item, in_or)
+    return list(found.items())
+
+
+def _extract_prereq_codes(prereqs: list[Any]) -> list[str]:
+    return [cod for cod, _ in _extract_prereq_edges_meta(prereqs)]
+
+
+def formatar_prereq_node(node: Any, *, parent_op: str | None = None) -> str:
+    if isinstance(node, str):
+        return node.strip().upper()
+    if isinstance(node, dict):
+        op = str(node.get("op") or "AND").strip().upper()
+        sep = " OU " if op == "OR" else " + "
+        parts = [
+            formatar_prereq_node(it, parent_op=op)
+            for it in (node.get("itens") or node.get("items") or [])
+        ]
+        parts = [p for p in parts if p]
+        if not parts:
+            return ""
+        joined = sep.join(parts)
+        if len(parts) > 1 and parent_op is not None and parent_op != op:
+            return f"({joined})"
+        return joined
+    return str(node or "").strip().upper()
+
+
+def formatar_prereqs(prereqs: list[Any]) -> str:
+    parts = [formatar_prereq_node(it, parent_op="AND") for it in (prereqs or [])]
+    return ", ".join(p for p in parts if p)
+
+
+def _avaliar_prereq_node(node: Any, aprovadas: set[str]) -> tuple[bool, str]:
+    if isinstance(node, str):
+        cod = node.strip().upper()
+        return (cod in aprovadas), cod
+    if isinstance(node, dict):
+        op = str(node.get("op") or "AND").strip().upper()
+        itens = node.get("itens") or node.get("items") or []
+        if not itens:
+            return True, ""
+        if op == "OR":
+            for it in itens:
+                ok, _ = _avaliar_prereq_node(it, aprovadas)
+                if ok:
+                    return True, ""
+            return False, formatar_prereq_node(node, parent_op="AND")
+        faltantes: list[str] = []
+        for it in itens:
+            ok, desc = _avaliar_prereq_node(it, aprovadas)
+            if not ok and desc:
+                faltantes.append(desc)
+        return (len(faltantes) == 0), " + ".join(faltantes)
+    return True, ""
+
+
+def _avaliar_prereqs(prereqs: list[Any], aprovadas: set[str]) -> tuple[bool, list[str]]:
+    faltantes: list[str] = []
+    for item in prereqs or []:
+        ok, desc = _avaliar_prereq_node(item, aprovadas)
+        if not ok and desc:
+            faltantes.append(desc)
+    return (len(faltantes) == 0), faltantes
+
+
+def _parse_bool_flag(raw: Any, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    return str(raw).strip().lower() in ("1", "true", "sim", "yes", "on")
+
+
 def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
     """Valida e normaliza uma disciplina obrigatória e suas regras de pré-requisito."""
     if not isinstance(raw, dict):
@@ -354,16 +519,38 @@ def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Código da disciplina obrigatória é obrigatório.")
 
     nome = str(raw.get("nome") or raw.get("nome_disciplina") or codigo).strip()
-    curso = str(raw.get("curso") or "BCX / Estatística").strip() or "BCX / Estatística"
 
+    cursos_raw = raw.get("cursos")
+    cursos: list[str] = []
+    if isinstance(cursos_raw, list):
+        cursos = [str(c).strip() for c in cursos_raw if str(c or "").strip()]
+    elif isinstance(cursos_raw, str) and cursos_raw.strip():
+        cursos = [c.strip() for c in re.split(r"[,;/]+", cursos_raw) if c.strip()]
+
+    curso_raw = str(raw.get("curso") or "").strip()
+    if curso_raw:
+        curso = curso_raw
+        if not cursos:
+            cursos = [c.strip() for c in curso.split("/") if c.strip()]
+    elif cursos:
+        curso = " / ".join(cursos)
+    else:
+        curso = "BCX / Estatística"
+        cursos = ["BCX", "Estatística"]
+
+    has_periodo_key = "periodo_sugerido" in raw or "periodo" in raw
     per_raw = raw.get("periodo_sugerido")
     if per_raw in (None, ""):
         per_raw = raw.get("periodo")
-    periodo = 1
-    if per_raw not in (None, ""):
+    if per_raw in (None, ""):
+        explicit_null_periodo = (
+            has_periodo_key and raw.get("periodo") is None and "periodo_sugerido" not in raw
+        )
+        periodo = 0 if explicit_null_periodo else 1
+    else:
         m = re.search(r"\d+", str(per_raw))
-        periodo = int(m.group(0)) if m else 1
-    periodo = max(1, min(12, periodo))
+        per_int = int(m.group(0)) if m else 1
+        periodo = 0 if per_int == 0 else max(1, min(12, per_int))
 
     cred_raw = raw.get("creditos")
     if cred_raw in (None, ""):
@@ -402,8 +589,9 @@ def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
         if "coreqs" in raw
         else raw.get("co_requisitos", raw.get("corequisitos", raw.get("coreq", [])))
     )
-    prereqs = _parse_code_list(prereqs_raw, exclude=codigo)
-    coreqs = [c for c in _parse_code_list(coreqs_raw, exclude=codigo) if c not in prereqs]
+    prereqs = _parse_prereq_list(prereqs_raw, exclude=codigo)
+    prereq_codes_set = set(_extract_prereq_codes(prereqs))
+    coreqs = [c for c in _parse_code_list(coreqs_raw, exclude=codigo) if c not in prereq_codes_set]
 
     min_cred_raw = raw.get("min_creditos", raw.get("creditos_minimos", 0))
     if min_cred_raw in (None, ""):
@@ -420,10 +608,16 @@ def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
             f"Use: {', '.join(s or '(auto)' for s in STATUS_MANUAIS_VALIDOS)}."
         )
 
+    requer_confirmacao_siga = _parse_bool_flag(raw.get("requer_confirmacao_siga"), False)
+    status_verificacao = str(raw.get("status_verificacao") or "").strip()
+    observacao = str(raw.get("observacao") or "").strip()
+    fonte = str(raw.get("fonte") or "").strip()
+
     return {
         "codigo": codigo,
         "nome": nome,
         "curso": curso,
+        "cursos": cursos,
         "periodo_sugerido": periodo,
         "creditos": round(creditos, 2),
         "obrigatoria": obrigatoria,
@@ -431,6 +625,10 @@ def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
         "coreqs": coreqs,
         "min_creditos": round(min_creditos, 2),
         "status_manual": status_manual,
+        "requer_confirmacao_siga": requer_confirmacao_siga,
+        "status_verificacao": status_verificacao,
+        "observacao": observacao,
+        "fonte": fonte,
     }
 
 
@@ -485,11 +683,11 @@ def _resolver_estados_e_grafo(
 
     cursando -= aprovadas
 
-    # Pré-requisitos diretos satisfeitos (sem contar co-requisitos ainda)
+    # Pré-requisitos diretos e compostos (AND/OR) satisfeitos
     def _prereqs_ok(ob: dict[str, Any]) -> tuple[bool, list[str]]:
-        faltando_pr = [p for p in (ob.get("prereqs") or []) if p not in aprovadas]
+        ok_pr, faltando_pr = _avaliar_prereqs(ob.get("prereqs") or [], aprovadas)
         motivos: list[str] = []
-        if faltando_pr:
+        if not ok_pr and faltando_pr:
             motivos.append(f"Pré-requisito(s) pendente(s): {', '.join(faltando_pr)}")
         min_c = float(ob.get("min_creditos") or 0.0)
         if min_c > 0 and creditos_integralizados < min_c:
@@ -509,7 +707,7 @@ def _resolver_estados_e_grafo(
     edges: list[dict[str, Any]] = []
 
     for cod, ob in by_code.items():
-        for p in ob.get("prereqs") or []:
+        for p, is_alt in _extract_prereq_edges_meta(ob.get("prereqs") or []):
             if p in by_code:
                 adj_prereq[p].append(cod)
                 in_deg[cod] += 1
@@ -518,6 +716,7 @@ def _resolver_estados_e_grafo(
                         "from": p,
                         "to": cod,
                         "tipo": "prereq",
+                        "alternativo": is_alt,
                         "satisfeita": p in aprovadas,
                     }
                 )
@@ -528,6 +727,7 @@ def _resolver_estados_e_grafo(
                         "from": c,
                         "to": cod,
                         "tipo": "coreq",
+                        "alternativo": False,
                         "satisfeita": c in aprovadas or c in cursando,
                     }
                 )
@@ -588,18 +788,30 @@ def _resolver_estados_e_grafo(
                     motivos.append(f"Co-requisito bloqueado: {c}")
             status = "liberada" if (ok_pr and not motivos) else "bloqueada"
 
+        prereqs_val = list(ob.get("prereqs") or [])
+        cursos_val = list(ob.get("cursos") or [])
+        if not cursos_val and ob.get("curso"):
+            cursos_val = [c.strip() for c in str(ob["curso"]).split("/") if c.strip()]
+
         nodes.append(
             {
                 "codigo": cod,
                 "nome": ob["nome"],
                 "curso": ob["curso"],
+                "cursos": cursos_val,
                 "periodo_sugerido": int(ob["periodo_sugerido"]),
                 "creditos": float(ob["creditos"]),
                 "obrigatoria": bool(ob["obrigatoria"]),
-                "prereqs": list(ob.get("prereqs") or []),
+                "prereqs": prereqs_val,
+                "prereqs_codigos": _extract_prereq_codes(prereqs_val),
+                "prereqs_texto": formatar_prereqs(prereqs_val),
                 "coreqs": list(ob.get("coreqs") or []),
                 "min_creditos": float(ob.get("min_creditos") or 0.0),
                 "status_manual": ob.get("status_manual") or "",
+                "requer_confirmacao_siga": bool(ob.get("requer_confirmacao_siga", False)),
+                "status_verificacao": str(ob.get("status_verificacao") or ""),
+                "observacao": str(ob.get("observacao") or ""),
+                "fonte": str(ob.get("fonte") or ""),
                 "status": status,
                 "pendente": status in ("liberada", "bloqueada"),
                 "motivos_bloqueio": motivos,
@@ -612,7 +824,13 @@ def _resolver_estados_e_grafo(
             }
         )
 
-    nodes.sort(key=lambda n: (n["periodo_sugerido"], n["nivel_topologico"], n["codigo"]))
+    nodes.sort(
+        key=lambda n: (
+            99 if n["periodo_sugerido"] <= 0 else n["periodo_sugerido"],
+            n["nivel_topologico"],
+            n["codigo"],
+        )
+    )
     return {
         "nodes": nodes,
         "edges": edges,
@@ -640,12 +858,22 @@ def construir_grafo_prereqs(
         codigos_ofertados=codigos_ofertados,
     )
     all_nodes = full["nodes"]
-    cursos_disponiveis = sorted({n["curso"] for n in all_nodes if n.get("curso")})
+    cursos_set: set[str] = set()
+    for n in all_nodes:
+        if n.get("cursos"):
+            cursos_set.update(n["cursos"])
+        elif n.get("curso"):
+            cursos_set.add(n["curso"])
+    cursos_disponiveis = sorted(cursos_set)
 
     nodes = all_nodes
     if filtro_curso:
         fc = filtro_curso.strip().lower()
-        nodes = [n for n in nodes if fc in n["curso"].lower()]
+        nodes = [
+            n
+            for n in nodes
+            if fc in n["curso"].lower() or any(fc in c.lower() for c in n.get("cursos") or [])
+        ]
     if filtro_status:
         fs = filtro_status.strip().lower()
         if fs == "pendente":
@@ -691,6 +919,9 @@ def construir_grafo_prereqs(
             "creditos_integralizados": full["creditos_integralizados"],
             "creditos_obrigatorias_total": round(total_creditos_obrig, 2),
             "creditos_obrigatorias_concluidos": round(creditos_concluidos_obrig, 2),
+            "requer_confirmacao_siga": sum(
+                1 for n in all_nodes if n.get("requer_confirmacao_siga")
+            ),
         },
     }
 
@@ -719,8 +950,8 @@ def verificar_prereqs_grade(
         node = by_code.get(cod)
         if not node or cod in aprovadas:
             continue
-        faltando = [p for p in node["prereqs"] if p not in aprovadas]
-        if faltando:
+        ok_pr, faltando = _avaliar_prereqs(node["prereqs"], aprovadas)
+        if not ok_pr and faltando:
             alertas.append(
                 {
                     "nivel": "error",
@@ -1001,10 +1232,15 @@ def importar_prereqs_auto(
 
 
 def _row_to_obrigatoria(row: Any) -> dict[str, Any]:
+    keys = set(row.keys())
+    cursos = json.loads(row["cursos_json"] or "[]") if "cursos_json" in keys else []
+    if not cursos and row["curso"]:
+        cursos = [c.strip() for c in str(row["curso"]).split("/") if c.strip()]
     return {
         "codigo": row["codigo"],
         "nome": row["nome"],
         "curso": row["curso"],
+        "cursos": cursos,
         "periodo_sugerido": int(row["periodo_sugerido"]),
         "creditos": float(row["creditos"]),
         "obrigatoria": bool(row["obrigatoria"]),
@@ -1012,6 +1248,14 @@ def _row_to_obrigatoria(row: Any) -> dict[str, Any]:
         "coreqs": json.loads(row["coreqs_json"] or "[]"),
         "min_creditos": float(row["min_creditos"] or 0.0),
         "status_manual": row["status_manual"] or "",
+        "requer_confirmacao_siga": (
+            bool(row["requer_confirmacao_siga"]) if "requer_confirmacao_siga" in keys else False
+        ),
+        "status_verificacao": (
+            row["status_verificacao"] or "" if "status_verificacao" in keys else ""
+        ),
+        "observacao": row["observacao"] or "" if "observacao" in keys else "",
+        "fonte": row["fonte"] or "" if "fonte" in keys else "",
         "atualizado_em": row["atualizado_em"],
     }
 
@@ -1019,10 +1263,11 @@ def _row_to_obrigatoria(row: Any) -> dict[str, Any]:
 def listar_obrigatorias_db(db: GradeDB) -> list[dict[str, Any]]:
     rows = db.conn.execute(
         """
-        SELECT codigo, nome, curso, periodo_sugerido, creditos, obrigatoria,
-               prereqs_json, coreqs_json, min_creditos, status_manual, atualizado_em
+        SELECT codigo, nome, curso, cursos_json, periodo_sugerido, creditos, obrigatoria,
+               prereqs_json, coreqs_json, min_creditos, status_manual,
+               requer_confirmacao_siga, status_verificacao, observacao, fonte, atualizado_em
         FROM obrigatorias_curso
-        ORDER BY periodo_sugerido ASC, codigo ASC
+        ORDER BY CASE WHEN periodo_sugerido <= 0 THEN 99 ELSE periodo_sugerido END ASC, codigo ASC
         """
     ).fetchall()
     return [_row_to_obrigatoria(r) for r in rows]
@@ -1035,13 +1280,15 @@ def salvar_obrigatoria_db(db: GradeDB, raw: dict[str, Any]) -> dict[str, Any]:
         db.conn.execute(
             """
             INSERT INTO obrigatorias_curso (
-                codigo, nome, curso, periodo_sugerido, creditos, obrigatoria,
-                prereqs_json, coreqs_json, min_creditos, status_manual, atualizado_em
+                codigo, nome, curso, cursos_json, periodo_sugerido, creditos, obrigatoria,
+                prereqs_json, coreqs_json, min_creditos, status_manual,
+                requer_confirmacao_siga, status_verificacao, observacao, fonte, atualizado_em
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(codigo) DO UPDATE SET
                 nome = excluded.nome,
                 curso = excluded.curso,
+                cursos_json = excluded.cursos_json,
                 periodo_sugerido = excluded.periodo_sugerido,
                 creditos = excluded.creditos,
                 obrigatoria = excluded.obrigatoria,
@@ -1049,12 +1296,17 @@ def salvar_obrigatoria_db(db: GradeDB, raw: dict[str, Any]) -> dict[str, Any]:
                 coreqs_json = excluded.coreqs_json,
                 min_creditos = excluded.min_creditos,
                 status_manual = excluded.status_manual,
+                requer_confirmacao_siga = excluded.requer_confirmacao_siga,
+                status_verificacao = excluded.status_verificacao,
+                observacao = excluded.observacao,
+                fonte = excluded.fonte,
                 atualizado_em = excluded.atualizado_em
             """,
             (
                 item["codigo"],
                 item["nome"],
                 item["curso"],
+                json.dumps(item["cursos"], ensure_ascii=False),
                 item["periodo_sugerido"],
                 item["creditos"],
                 1 if item["obrigatoria"] else 0,
@@ -1062,6 +1314,10 @@ def salvar_obrigatoria_db(db: GradeDB, raw: dict[str, Any]) -> dict[str, Any]:
                 json.dumps(item["coreqs"], ensure_ascii=False),
                 item["min_creditos"],
                 item["status_manual"],
+                1 if item["requer_confirmacao_siga"] else 0,
+                item["status_verificacao"],
+                item["observacao"],
+                item["fonte"],
                 now,
             ),
         )
@@ -1111,13 +1367,15 @@ def importar_obrigatorias_db(
         db.conn.executemany(
             """
             INSERT INTO obrigatorias_curso (
-                codigo, nome, curso, periodo_sugerido, creditos, obrigatoria,
-                prereqs_json, coreqs_json, min_creditos, status_manual, atualizado_em
+                codigo, nome, curso, cursos_json, periodo_sugerido, creditos, obrigatoria,
+                prereqs_json, coreqs_json, min_creditos, status_manual,
+                requer_confirmacao_siga, status_verificacao, observacao, fonte, atualizado_em
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(codigo) DO UPDATE SET
                 nome = excluded.nome,
                 curso = excluded.curso,
+                cursos_json = excluded.cursos_json,
                 periodo_sugerido = excluded.periodo_sugerido,
                 creditos = excluded.creditos,
                 obrigatoria = excluded.obrigatoria,
@@ -1125,6 +1383,10 @@ def importar_obrigatorias_db(
                 coreqs_json = excluded.coreqs_json,
                 min_creditos = excluded.min_creditos,
                 status_manual = excluded.status_manual,
+                requer_confirmacao_siga = excluded.requer_confirmacao_siga,
+                status_verificacao = excluded.status_verificacao,
+                observacao = excluded.observacao,
+                fonte = excluded.fonte,
                 atualizado_em = excluded.atualizado_em
             """,
             [
@@ -1132,6 +1394,7 @@ def importar_obrigatorias_db(
                     it["codigo"],
                     it["nome"],
                     it["curso"],
+                    json.dumps(it["cursos"], ensure_ascii=False),
                     it["periodo_sugerido"],
                     it["creditos"],
                     1 if it["obrigatoria"] else 0,
@@ -1139,12 +1402,29 @@ def importar_obrigatorias_db(
                     json.dumps(it["coreqs"], ensure_ascii=False),
                     it["min_creditos"],
                     it["status_manual"],
+                    1 if it["requer_confirmacao_siga"] else 0,
+                    it["status_verificacao"],
+                    it["observacao"],
+                    it["fonte"],
                     now,
                 )
                 for it in normalized
             ],
         )
     return len(normalized)
+
+
+def carregar_catalogo_ufjf_dcc(path: Path | None = None) -> list[dict[str, Any]]:
+    """Carrega e normaliza o catálogo validado UFJF/DCC (54 disciplinas)."""
+    target = path or CATALOGO_UFJF_DCC_PATH
+    raw_text = target.read_text(encoding="utf-8")
+    return parse_prereqs_json(raw_text)
+
+
+def seed_catalogo_ufjf_dcc_db(db: GradeDB, *, modo: str = "replace") -> int:
+    """Importa o catálogo oficial UFJF/DCC (54 disciplinas) no SQLite."""
+    itens = carregar_catalogo_ufjf_dcc()
+    return importar_obrigatorias_db(db, itens, modo=modo)
 
 
 def seed_catalogo_inicial_db(db: GradeDB, *, force: bool = False) -> int:

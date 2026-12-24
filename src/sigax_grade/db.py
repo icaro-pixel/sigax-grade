@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS obrigatorias_curso (
     codigo TEXT PRIMARY KEY,
     nome TEXT NOT NULL,
     curso TEXT NOT NULL DEFAULT 'BCX / Estatística',
+    cursos_json TEXT NOT NULL DEFAULT '[]',
     periodo_sugerido INTEGER NOT NULL DEFAULT 1,
     creditos REAL NOT NULL DEFAULT 4,
     obrigatoria INTEGER NOT NULL DEFAULT 1,
@@ -113,6 +114,10 @@ CREATE TABLE IF NOT EXISTS obrigatorias_curso (
     coreqs_json TEXT NOT NULL DEFAULT '[]',
     min_creditos REAL NOT NULL DEFAULT 0,
     status_manual TEXT NOT NULL DEFAULT '',
+    requer_confirmacao_siga INTEGER NOT NULL DEFAULT 0,
+    status_verificacao TEXT NOT NULL DEFAULT '',
+    observacao TEXT NOT NULL DEFAULT '',
+    fonte TEXT NOT NULL DEFAULT '',
     atualizado_em TEXT NOT NULL
 );
 
@@ -154,6 +159,24 @@ class GradeDB:
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
+        self._migrate_obrigatorias_columns()
+
+    def _migrate_obrigatorias_columns(self) -> None:
+        existing = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(obrigatorias_curso)").fetchall()
+        }
+        migrations = [
+            ("cursos_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("requer_confirmacao_siga", "INTEGER NOT NULL DEFAULT 0"),
+            ("status_verificacao", "TEXT NOT NULL DEFAULT ''"),
+            ("observacao", "TEXT NOT NULL DEFAULT ''"),
+            ("fonte", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        with self.conn:
+            for col, ddl in migrations:
+                if col not in existing:
+                    self.conn.execute(f"ALTER TABLE obrigatorias_curso ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         self.conn.close()

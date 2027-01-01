@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from itertools import combinations
 from typing import Any
 
@@ -249,7 +250,7 @@ def analisar_grade(
                         {
                             "nivel": "error",
                             "tipo": "conflito",
-                            "codigo": a["codigo"],
+                            "codigo": a["codigo"] or b["codigo"],
                             "mensagem": msg,
                         }
                     )
@@ -496,7 +497,30 @@ def solve_grades(
             },
         }
 
-    ativas = [d for d in disciplinas if d.get("ativa", True)]
+    ativas_raw = [d for d in disciplinas if d.get("ativa", True)]
+    if not ativas_raw:
+        return {
+            "total_combinacoes": 0,
+            "contagem_truncada": False,
+            "combinacoes": [],
+            "diagnostico": {
+                "resumo": "Nenhuma disciplina ativa selecionada.",
+                "disciplinas_sem_turmas": [],
+                "pares_incompativeis": [],
+                "subconjunto_maximo_compativel": [],
+            },
+        }
+
+    # Normaliza código em uppercase/strip e deduplica preservando a primeira ocorrência
+    ativas: list[dict[str, Any]] = []
+    seen_cods: set[str] = set()
+    for d in ativas_raw:
+        cod_up = str(d["codigo"]).strip().upper()
+        if not cod_up or cod_up in seen_cods:
+            continue
+        seen_cods.add(cod_up)
+        ativas.append({**d, "codigo": cod_up})
+
     if not ativas:
         return {
             "total_combinacoes": 0,
@@ -512,12 +536,24 @@ def solve_grades(
 
     obrigatorias = [d for d in ativas if d.get("obrigatoria", True)]
     opcionais = [d for d in ativas if not d.get("obrigatoria", True)]
-    opcionais_codigos = {d["codigo"].strip().upper() for d in opcionais}
+    opcionais_codigos = {d["codigo"] for d in opcionais}
     modo = (
         modo_opcionais
         if modo_opcionais in ("nenhuma", "maximo", "exato", "faixa")
         else "nenhuma"
     )
+
+    max_minutos: int | None = None
+    max_horas_val: float | None = None
+    if max_horas_semana is not None:
+        if isinstance(max_horas_semana, bool):
+            raise ValueError("max_horas_semana deve ser numérico.")
+        horas_f = float(max_horas_semana)
+        if not math.isfinite(horas_f):
+            raise ValueError("max_horas_semana deve ser finito.")
+        if horas_f > 0:
+            max_horas_val = horas_f
+            max_minutos = int(round(horas_f * 60))
 
     travadas_norm = {k.strip().upper(): int(v) for k, v in (turmas_travadas or {}).items()}
     bloqueio_ivs = _extract_intervals(bloqueios or [])
@@ -527,7 +563,6 @@ def solve_grades(
 
     for disc in ativas:
         cod = disc["codigo"]
-        cod_up = cod.strip().upper()
         is_obrig = disc.get("obrigatoria", True)
         raw_turmas = list(disc.get("turmas") or [])
         if not raw_turmas:
@@ -542,7 +577,7 @@ def solve_grades(
             continue
 
         pool = raw_turmas
-        travada_id = travadas_norm.get(cod_up)
+        travada_id = travadas_norm.get(cod)
         if travada_id is not None:
             pool = [t for t in pool if int(t["id_turma"]) == travada_id]
             if not pool:
@@ -629,23 +664,21 @@ def solve_grades(
 
     max_retornadas = max(1, int(max_retornadas))
     max_contagem = max(1, int(max_contagem))
-    ordem_index = {d["codigo"].upper(): idx for idx, d in enumerate(ativas)}
+    ordem_index = {d["codigo"]: idx for idx, d in enumerate(ativas)}
     max_armazenadas = max(max_retornadas * 4, 2000)
-    minutos_by_id = {
-        int(t["id_turma"]): sum(
-            fim - ini for _, ini, fim in _extract_intervals(t.get("horarios") or [])
-        )
-        for pool in candidatas.values()
-        for t in pool
-    }
-    max_minutos = (
-        int(round(float(max_horas_semana) * 60))
-        if max_horas_semana is not None and float(max_horas_semana) > 0
-        else None
-    )
+    # Mescla intervalos sobrepostos por dia para alinhar o teto com _calcular_metricas
+    minutos_by_id: dict[int, int] = {}
+    for pool in candidatas.values():
+        for t in pool:
+            by_day: dict[int, list[tuple[int, int]]] = {}
+            for dia, ini, fim in _extract_intervals(t.get("horarios") or []):
+                by_day.setdefault(dia, []).append((ini, fim))
+            minutos_by_id[int(t["id_turma"])] = sum(
+                fim - ini for slots in by_day.values() for ini, fim in _merge_day_slots(slots)
+            )
 
     def _solve_group(
-        cods: list[str], *, limit_count: int = max_contagem
+        cods: list[str], *, limit_count: int = max_contagem, enforce_cap: bool = True
     ) -> tuple[int, bool, list[list[dict[str, Any]]]]:
         if not cods:
             return 0, False, []
@@ -653,6 +686,7 @@ def solve_grades(
         trunc_local = False
         sols_local: list[list[dict[str, Any]]] = []
         dominios_init = {c: candidatas[c] for c in cods}
+        cap_min = max_minutos if enforce_cap else None
 
         def _backtrack(
             restantes: list[str],
@@ -669,7 +703,10 @@ def solve_grades(
                 total_local += 1
                 if len(sols_local) < max_armazenadas:
                     ordenada = sorted(
-                        escolha, key=lambda t: ordem_index.get(t["codigo_disciplina"].upper(), 0)
+                        escolha,
+                        key=lambda t: ordem_index.get(
+                            str(t["codigo_disciplina"]).strip().upper(), 0
+                        ),
                     )
                     sols_local.append(ordenada)
                 return
@@ -698,7 +735,7 @@ def solve_grades(
                     continue
 
                 novo_min = min_acum + minutos_by_id.get(tid, 0)
-                if max_minutos is not None and novo_min > max_minutos:
+                if cap_min is not None and novo_min > cap_min:
                     continue
 
                 escolha.append(turma)
@@ -827,11 +864,23 @@ def solve_grades(
                 if truncada:
                     break
             if total == 0:
-                diag_override = {
-                    "resumo": (
+                if lo == 0 and hi == 0 and not obrig_cods:
+                    resumo_faixa = (
+                        "Nenhuma disciplina obrigatória ativa e faixa de opcionais 0–0 "
+                        "não gera grade."
+                    )
+                else:
+                    sufixo_cap = (
+                        f" (limite de {max_horas_val:g}h/sem ativo)"
+                        if max_horas_val is not None
+                        else ""
+                    )
+                    resumo_faixa = (
                         f"As obrigatórias são compatíveis, mas nenhuma combinação "
-                        f"entre {lo} e {hi} opcional(is) é viável sem conflito."
-                    ),
+                        f"entre {lo} e {hi} opcional(is) é viável sem conflito{sufixo_cap}."
+                    )
+                diag_override = {
+                    "resumo": resumo_faixa,
                     "disciplinas_sem_turmas": [],
                     "pares_incompativeis": [],
                     "subconjunto_maximo_compativel": obrig_cods,
@@ -856,6 +905,23 @@ def solve_grades(
                     break
 
     if total == 0:
+        if (
+            diag_override is None
+            and max_minutos is not None
+            and max_horas_val is not None
+            and obrig_cods
+        ):
+            sem_cap, _, _ = _solve_group(obrig_cods, limit_count=1, enforce_cap=False)
+            if sem_cap > 0:
+                diag_override = {
+                    "resumo": (
+                        f"As obrigatórias são compatíveis em horário, mas excedem o limite "
+                        f"de {max_horas_val:g}h/semana."
+                    ),
+                    "disciplinas_sem_turmas": [],
+                    "pares_incompativeis": [],
+                    "subconjunto_maximo_compativel": obrig_cods,
+                }
         return {
             "total_combinacoes": 0,
             "contagem_truncada": False,

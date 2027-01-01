@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import re
 from collections import deque
 from datetime import UTC, datetime
@@ -344,6 +345,48 @@ def _parse_code_list(raw: Any, *, exclude: str = "") -> list[str]:
     return out
 
 
+def _parse_prereq_text(raw_text: str, *, exclude: str = "") -> list[str | dict[str, Any]]:
+    text = str(raw_text or "").strip().upper()
+    if not text or text in ("-", "NENHUM", "NENHUMA", "NONE", "N/A", "SEM", "[]"):
+        return []
+    out: list[str | dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for clause in re.split(r"[,;]", text):
+        clean_clause = clause.strip()
+        if not clean_clause:
+            continue
+        if re.search(r"\b(?:OU|OR)\b|\|", clean_clause):
+            alt_items: list[str | dict[str, Any]] = []
+            seen_alt: set[str] = set()
+            for alt in re.split(r"\b(?:OU|OR)\b|\|", clean_clause):
+                codes = _parse_code_list(alt, exclude=exclude)
+                if not codes:
+                    continue
+                node: str | dict[str, Any] = (
+                    codes[0] if len(codes) == 1 else {"op": "AND", "itens": codes}
+                )
+                key = json.dumps(node, sort_keys=True, ensure_ascii=False)
+                if key not in seen_alt:
+                    seen_alt.add(key)
+                    alt_items.append(node)
+            if not alt_items:
+                continue
+            item: str | dict[str, Any] = (
+                alt_items[0] if len(alt_items) == 1 else {"op": "OR", "itens": alt_items}
+            )
+            key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                out.append(item)
+        else:
+            for code in _parse_code_list(clean_clause, exclude=exclude):
+                key = json.dumps(code, sort_keys=True, ensure_ascii=False)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    out.append(code)
+    return out
+
+
 def _parse_prereq_item(raw: Any, *, exclude: str = "") -> str | dict[str, Any] | None:
     ex = exclude.upper()
     if isinstance(raw, dict):
@@ -369,6 +412,14 @@ def _parse_prereq_item(raw: Any, *, exclude: str = "") -> str | dict[str, Any] |
             return parsed_itens[0]
         return {"op": op, "itens": parsed_itens}
 
+    if isinstance(raw, str) and re.search(r"\b(?:OU|OR)\b|\|", raw.upper()):
+        items = _parse_prereq_text(raw, exclude=ex)
+        if not items:
+            return None
+        if len(items) == 1:
+            return items[0]
+        return {"op": "AND", "itens": items}
+
     codes = _parse_code_list(raw, exclude=ex)
     if not codes:
         return None
@@ -387,9 +438,9 @@ def _parse_prereq_list(raw: Any, *, exclude: str = "") -> list[str | dict[str, A
             try:
                 raw = json.loads(text)
             except json.JSONDecodeError:
-                return _parse_code_list(text, exclude=ex)
+                return _parse_prereq_text(text, exclude=ex)
         else:
-            return _parse_code_list(text, exclude=ex)
+            return _parse_prereq_text(text, exclude=ex)
 
     if isinstance(raw, dict):
         parsed = _parse_prereq_item(raw, exclude=ex)
@@ -548,22 +599,38 @@ def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
         )
         periodo = 0 if explicit_null_periodo else 1
     else:
-        m = re.search(r"\d+", str(per_raw))
-        per_int = int(m.group(0)) if m else 1
+        if isinstance(per_raw, bool):
+            raise ValueError(f"periodo_sugerido inválido para {codigo}: {per_raw!r}")
+        if isinstance(per_raw, (int, float)):
+            if not math.isfinite(float(per_raw)) or per_raw < 0:
+                raise ValueError(f"periodo_sugerido inválido para {codigo}: {per_raw!r}")
+            per_int = int(per_raw)
+        else:
+            per_str = str(per_raw).strip()
+            if re.fullmatch(r"-\d+(?:[.,]\d+)?", per_str):
+                raise ValueError(f"periodo_sugerido inválido para {codigo}: {per_raw!r}")
+            m = re.search(r"\d+", per_str)
+            per_int = int(m.group(0)) if m else 1
         periodo = 0 if per_int == 0 else max(1, min(12, per_int))
 
     cred_raw = raw.get("creditos")
     if cred_raw in (None, ""):
         ch_raw = raw.get("carga_horaria") or raw.get("ch")
         if ch_raw not in (None, ""):
+            if isinstance(ch_raw, bool):
+                raise ValueError(f"carga_horaria inválida para {codigo}: {ch_raw!r}")
             m_ch = re.search(r"[\d.,]+", str(ch_raw))
             ch_val = float(m_ch.group(0).replace(",", ".")) if m_ch else 60.0
+            if not math.isfinite(ch_val):
+                raise ValueError(f"carga_horaria inválida para {codigo}: {ch_raw!r}")
             creditos = round(ch_val / 15.0, 2) if ch_val >= 15 else ch_val
         else:
             creditos = 4.0
     else:
+        if isinstance(cred_raw, bool):
+            raise ValueError(f"Créditos inválidos para {codigo}: {cred_raw!r}")
         creditos = float(str(cred_raw).strip().replace(",", "."))
-    if creditos <= 0:
+    if not math.isfinite(creditos) or creditos <= 0:
         raise ValueError(f"Créditos inválidos para {codigo}: {creditos}")
 
     obrig_raw = raw.get("obrigatoria", True)
@@ -597,7 +664,12 @@ def normalizar_obrigatoria(raw: dict[str, Any]) -> dict[str, Any]:
     if min_cred_raw in (None, ""):
         min_creditos = 0.0
     else:
-        min_creditos = max(0.0, float(str(min_cred_raw).strip().replace(",", ".")))
+        if isinstance(min_cred_raw, bool):
+            raise ValueError(f"min_creditos inválido para {codigo}: {min_cred_raw!r}")
+        parsed_min = float(str(min_cred_raw).strip().replace(",", "."))
+        if not math.isfinite(parsed_min):
+            raise ValueError(f"min_creditos inválido para {codigo}: {min_cred_raw!r}")
+        min_creditos = max(0.0, parsed_min)
 
     status_manual = str(raw.get("status_manual") or raw.get("status") or "").strip().lower()
     if status_manual in ("liberada", "bloqueada", "auto"):
@@ -747,10 +819,28 @@ def _resolver_estados_e_grafo(
 
     ciclos: list[str] = []
     if len(topo_order) < len(by_code):
-        ciclos = sorted(c for c in by_code if c not in level)
-        for c in ciclos:
+        nao_resolvidos = sorted(c for c in by_code if c not in level)
+        for c in nao_resolvidos:
             level[c] = max(0, int(by_code[c].get("periodo_sugerido") or 1) - 1)
             topo_order.append(c)
+        # Poda nós dependentes à jusante (out_deg == 0) para reportar só participantes do ciclo
+        rem = set(nao_resolvidos)
+        out_deg = {u: sum(1 for v in adj_prereq[u] if v in rem) for u in rem}
+        rev_adj: dict[str, list[str]] = {u: [] for u in rem}
+        for u in rem:
+            for v in adj_prereq[u]:
+                if v in rem:
+                    rev_adj[v].append(u)
+        sinks = deque(u for u, deg in out_deg.items() if deg == 0)
+        while sinks:
+            s = sinks.popleft()
+            rem.discard(s)
+            for prev in rev_adj[s]:
+                if prev in rem:
+                    out_deg[prev] -= 1
+                    if out_deg[prev] == 0:
+                        sinks.append(prev)
+        ciclos = sorted(rem)
 
     # Impacto transitivo (quantas disciplinas dependem direta ou indiretamente deste nó)
     def _count_descendants(start: str) -> int:
@@ -796,12 +886,12 @@ def _resolver_estados_e_grafo(
         nodes.append(
             {
                 "codigo": cod,
-                "nome": ob["nome"],
-                "curso": ob["curso"],
+                "nome": ob.get("nome") or cod,
+                "curso": ob.get("curso") or "",
                 "cursos": cursos_val,
-                "periodo_sugerido": int(ob["periodo_sugerido"]),
-                "creditos": float(ob["creditos"]),
-                "obrigatoria": bool(ob["obrigatoria"]),
+                "periodo_sugerido": int(ob.get("periodo_sugerido", 1)),
+                "creditos": float(ob.get("creditos") or 0.0),
+                "obrigatoria": bool(ob.get("obrigatoria", True)),
                 "prereqs": prereqs_val,
                 "prereqs_codigos": _extract_prereq_codes(prereqs_val),
                 "prereqs_texto": formatar_prereqs(prereqs_val),
@@ -1120,7 +1210,7 @@ def parse_planilha_ufjf(raw_text: str, *, curso_padrao: str = "UFJF") -> list[di
             nome = cols[cod_idx + 1] if cod_idx + 1 < len(cols) else codigo
             rest_cols = cols[cod_idx + 2 :]
             creditos = 4.0
-            prereqs: list[str] = []
+            prereqs: list[Any] = []
             coreqs: list[str] = []
             min_cred = 0.0
 
@@ -1139,7 +1229,7 @@ def parse_planilha_ufjf(raw_text: str, *, curso_padrao: str = "UFJF") -> list[di
                     if m_mc:
                         min_cred = float(m_mc.group(0))
                 else:
-                    prereqs.extend(_parse_code_list(col, exclude=codigo))
+                    prereqs.extend(_parse_prereq_list(col, exclude=codigo))
 
             items.append(
                 normalizar_obrigatoria(
@@ -1171,9 +1261,9 @@ def parse_planilha_ufjf(raw_text: str, *, curso_padrao: str = "UFJF") -> list[di
             coreqs = _parse_code_list(m_co.group(1), exclude=codigo)
             after_code = after_code[: m_co.start()] + " " + after_code[m_co.end() :]
 
-        m_pr = re.search(r"pr[eé][\s-]*req(?:uisitos?)?\s*[:=]?\s*([^;|\n]+)", after_code, re.I)
+        m_pr = re.search(r"pr[eé][\s-]*req(?:uisitos?)?\s*[:=]?\s*([^;\n]+)", after_code, re.I)
         if m_pr:
-            prereqs = _parse_code_list(m_pr.group(1), exclude=codigo)
+            prereqs = _parse_prereq_list(m_pr.group(1), exclude=codigo)
             after_code = after_code[: m_pr.start()] + " " + after_code[m_pr.end() :]
 
         m_mc = re.search(r"(\d+)\s*cr[eé]ditos?\s*m[ií]n", after_code, re.I)
@@ -1429,11 +1519,12 @@ def seed_catalogo_ufjf_dcc_db(db: GradeDB, *, modo: str = "replace") -> int:
 
 def seed_catalogo_inicial_db(db: GradeDB, *, force: bool = False) -> int:
     """Popula o catálogo inicial BCX/Estatística/DCC se vazio (ou se force=True)."""
-    count = int(db.conn.execute("SELECT COUNT(*) FROM obrigatorias_curso").fetchone()[0])
-    if count > 0 and not force:
-        return 0
-    return importar_obrigatorias_db(
-        db,
-        CATALOGO_INICIAL_UFJF,
-        modo="replace" if force else "merge",
-    )
+    with db._lock:
+        count = int(db.conn.execute("SELECT COUNT(*) FROM obrigatorias_curso").fetchone()[0])
+        if count > 0 and not force:
+            return 0
+        return importar_obrigatorias_db(
+            db,
+            CATALOGO_INICIAL_UFJF,
+            modo="replace" if force else "merge",
+        )

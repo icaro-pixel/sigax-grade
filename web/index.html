@@ -992,7 +992,7 @@
           <div class="field"><label>Código *</label><input id="pr-f-codigo" placeholder="MAT156" /></div>
           <div class="field"><label>Nome *</label><input id="pr-f-nome" placeholder="Cálculo II" /></div>
           <div class="field"><label>Curso</label><input id="pr-f-curso" value="BCX / Estatística" /></div>
-          <div class="field"><label>Período sugerido</label><input id="pr-f-periodo" type="number" min="1" max="12" value="1" /></div>
+          <div class="field"><label>Período sugerido</label><input id="pr-f-periodo" type="number" min="0" max="12" value="1" /></div>
           <div class="field"><label>Créditos</label><input id="pr-f-creditos" type="number" step="0.5" min="1" max="20" value="4" /></div>
           <div class="field"><label>Pré-requisitos (vírgula)</label><input id="pr-f-prereqs" placeholder="MAT154, MAT155" /></div>
           <div class="field"><label>Co-requisitos (vírgula)</label><input id="pr-f-coreqs" placeholder="DCC119" /></div>
@@ -1243,6 +1243,7 @@
     // Estado Prereqs
     let prereqsGraph = { nodes: [], edges: [], niveis: [], ciclos: [], cursos: [], resumo: {} };
     let selectedPrereqCode = null;
+    let editingPrereqCode = null;
 
     // Estado Favoritos
     let favoritosList = [];
@@ -2539,6 +2540,7 @@
     function openPrereqForm(existing = null) {
       const dr = document.getElementById("pr-form-drawer");
       dr.classList.add("open");
+      editingPrereqCode = existing ? existing.codigo : null;
       document.getElementById("pr-form-title").textContent = existing ? `Editar ${existing.codigo}` : "Adicionar Disciplina Obrigatória";
       document.getElementById("pr-f-codigo").value = existing ? existing.codigo : "";
       document.getElementById("pr-f-codigo").disabled = !!existing;
@@ -2758,7 +2760,12 @@
       });
       tbody.querySelectorAll("[data-ira-del]").forEach(btn => {
         btn.addEventListener("click", async () => {
-          await api(`/api/ira/itens/${btn.dataset.iraDel}`, { method: "DELETE" });
+          const delId = Number(btn.dataset.iraDel);
+          await api(`/api/ira/itens/${delId}`, { method: "DELETE" });
+          if (iraEditId === delId) {
+            iraEditId = null;
+            document.getElementById("btn-ira-add").textContent = "Salvar Registro";
+          }
           await loadIra();
           await loadPrereqs();
           showToast("Registro removido do histórico.");
@@ -2843,8 +2850,10 @@
         });
         card.querySelector("[data-fav-ics]").addEventListener("click", () => exportIcs(f.turmas, f.nome));
         card.querySelector("[data-fav-del]").addEventListener("click", async () => {
+          const wasSelected = selectedFavIds.has(f.id);
           await api(`/api/favoritos/${f.id}`, { method: "DELETE" });
           await loadFavoritos();
+          if (wasSelected) document.getElementById("fav-compare-panel").innerHTML = "";
           showToast("Favorito removido.");
         });
         card.querySelector("[data-fav-apply]").addEventListener("click", async () => {
@@ -3024,24 +3033,42 @@
       document.getElementById("pr-layout-mode").addEventListener("change", renderPrereqsSvg);
       document.getElementById("pr-search").addEventListener("input", renderPrereqsSvg);
       document.getElementById("btn-pr-new").addEventListener("click", () => openPrereqForm(null));
-      document.getElementById("btn-pr-form-close").addEventListener("click", () => document.getElementById("pr-form-drawer").classList.remove("open"));
-      document.getElementById("btn-pr-cancel").addEventListener("click", () => document.getElementById("pr-form-drawer").classList.remove("open"));
+      document.getElementById("btn-pr-form-close").addEventListener("click", () => {
+        editingPrereqCode = null;
+        document.getElementById("pr-form-drawer").classList.remove("open");
+      });
+      document.getElementById("btn-pr-cancel").addEventListener("click", () => {
+        editingPrereqCode = null;
+        document.getElementById("pr-form-drawer").classList.remove("open");
+      });
       document.getElementById("btn-pr-save").addEventListener("click", async () => {
         try {
-          await api("/api/obrigatorias", {
-            method: "POST",
-            body: JSON.stringify({
-              codigo: document.getElementById("pr-f-codigo").value,
-              nome: document.getElementById("pr-f-nome").value,
-              curso: document.getElementById("pr-f-curso").value,
-              periodo_sugerido: Number(document.getElementById("pr-f-periodo").value || 1),
-              creditos: Number(document.getElementById("pr-f-creditos").value || 4),
-              prereqs: document.getElementById("pr-f-prereqs").value,
-              coreqs: document.getElementById("pr-f-coreqs").value,
-              min_creditos: Number(document.getElementById("pr-f-mincred").value || 0),
-              status_manual: document.getElementById("pr-f-status").value,
-            }),
-          });
+          const periodoRaw = document.getElementById("pr-f-periodo").value;
+          const creditosRaw = document.getElementById("pr-f-creditos").value;
+          const minCredRaw = document.getElementById("pr-f-mincred").value;
+          const payload = {
+            nome: document.getElementById("pr-f-nome").value,
+            curso: document.getElementById("pr-f-curso").value,
+            periodo_sugerido: periodoRaw === "" ? 1 : Number(periodoRaw),
+            creditos: creditosRaw === "" ? 4 : Number(creditosRaw),
+            prereqs: document.getElementById("pr-f-prereqs").value,
+            coreqs: document.getElementById("pr-f-coreqs").value,
+            min_creditos: minCredRaw === "" ? 0 : Number(minCredRaw),
+            status_manual: document.getElementById("pr-f-status").value,
+          };
+          if (editingPrereqCode) {
+            await api(`/api/obrigatorias/${encodeURIComponent(editingPrereqCode)}`, {
+              method: "PUT",
+              body: JSON.stringify(payload),
+            });
+          } else {
+            payload.codigo = document.getElementById("pr-f-codigo").value;
+            await api("/api/obrigatorias", {
+              method: "POST",
+              body: JSON.stringify(payload),
+            });
+          }
+          editingPrereqCode = null;
           document.getElementById("pr-form-drawer").classList.remove("open");
           await loadPrereqs();
           showToast("Disciplina obrigatória salva!");

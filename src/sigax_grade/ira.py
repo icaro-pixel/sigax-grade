@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -67,9 +68,12 @@ def _parse_float(val: Any, *, field: str) -> float:
     if not text:
         raise ValueError(f"Campo '{field}' vazio.")
     try:
-        return float(text)
+        num = float(text)
     except ValueError as exc:
         raise ValueError(f"Campo '{field}' numérico inválido: {val!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"Campo '{field}' deve ser um número finito: {val!r}")
+    return num
 
 
 def normalizar_status(raw: Any) -> str:
@@ -205,13 +209,17 @@ def calcular_ira(
             status = normalizar_status(status)
         contagem_status[status] = contagem_status.get(status, 0) + 1
 
-        cred = float(raw.get("creditos") or 0.0)
+        cred_val = raw.get("creditos")
+        cred = 0.0 if cred_val in (None, "") else _parse_float(cred_val, field="creditos")
         if cred <= 0:
             continue
         cod = str(raw.get("codigo") or "").strip().upper()
 
         if status in STATUS_ENTRAM_IRA:
-            nota_val = float(raw["nota"]) if raw.get("nota") is not None else 0.0
+            nota_raw = raw.get("nota")
+            nota_val = (
+                0.0 if nota_raw in (None, "") else _parse_float(nota_raw, field="nota")
+            )
             soma_ponderada += nota_val * cred
             creditos_ira += cred
             per = str(raw.get("periodo") or "Sem período").strip() or "Sem período"
@@ -234,7 +242,7 @@ def calcular_ira(
 
     ira_atual = round(soma_ponderada / creditos_ira, 2) if creditos_ira > 0 else 0.0
     creditos_integralizados = round(sum(integralizados_por_codigo.values()), 2)
-    meta = max(0.0, float(meta_creditos))
+    meta = max(0.0, _parse_float(meta_creditos, field="meta_creditos"))
     creditos_faltantes = round(max(meta - creditos_integralizados, 0.0), 2)
     percentual = round(min(100.0, (creditos_integralizados / meta) * 100.0), 1) if meta > 0 else 0.0
 
@@ -286,12 +294,28 @@ def simular_ira(
 ) -> dict[str, Any]:
     """Simula o impacto 'E se?' de disciplinas hipotéticas/atuais sobre o IRA."""
     base = calcular_ira(historico, meta_creditos=meta_creditos)
-    base_pond = float(base["soma_ponderada"])
-    base_cred = float(base["creditos_ira"])
+    # Recalcula soma ponderada e créditos sem arredondamento prévio para evitar deriva
+    base_pond = 0.0
+    base_cred = 0.0
+    integralizados_sim: dict[str, float] = {}
+    for h in historico:
+        st = normalizar_status(h.get("status") or "aprovada")
+        c_raw = h.get("creditos")
+        c_val = 0.0 if c_raw in (None, "") else _parse_float(c_raw, field="creditos")
+        if c_val <= 0:
+            continue
+        h_cod = str(h.get("codigo") or "").strip().upper()
+        if st in STATUS_ENTRAM_IRA:
+            n_raw = h.get("nota")
+            n_val = 0.0 if n_raw in (None, "") else _parse_float(n_raw, field="nota")
+            base_pond += n_val * c_val
+            base_cred += c_val
+        if st in STATUS_INTEGRALIZAM and h_cod:
+            integralizados_sim[h_cod] = max(integralizados_sim.get(h_cod, 0.0), c_val)
 
     sim_pond = 0.0
     sim_cred = 0.0
-    sim_integralizados = 0.0
+    extra_int_sem_cod = 0.0
     itens_detalhes: list[dict[str, Any]] = []
 
     for raw in simulacoes or []:
@@ -302,7 +326,8 @@ def simular_ira(
         if status == "cursando":
             # Na simulação "E se?", disciplina marcada como cursando entra como projetada
             status = "aprovada"
-        cod = str(raw.get("codigo") or "SIM").strip().upper()
+        raw_cod = str(raw.get("codigo") or "").strip().upper()
+        cod = raw_cod or "SIM"
         nome = str(raw.get("nome") or cod).strip()
         cred_raw = raw.get("creditos")
         if cred_raw in (None, ""):
@@ -317,7 +342,10 @@ def simular_ira(
             nota_val = None
             entra = False
             if status == "dispensada":
-                sim_integralizados += cred
+                if raw_cod:
+                    integralizados_sim[raw_cod] = max(integralizados_sim.get(raw_cod, 0.0), cred)
+                else:
+                    extra_int_sem_cod += cred
         else:
             nota_raw = raw.get("nota_esperada")
             if nota_raw in (None, ""):
@@ -332,7 +360,10 @@ def simular_ira(
             sim_pond += nota_val * cred
             sim_cred += cred
             if status == "aprovada":
-                sim_integralizados += cred
+                if raw_cod:
+                    integralizados_sim[raw_cod] = max(integralizados_sim.get(raw_cod, 0.0), cred)
+                else:
+                    extra_int_sem_cod += cred
 
         impacto_individual = 0.0
         if entra and (base_cred + cred) > 0:
@@ -386,7 +417,7 @@ def simular_ira(
         "creditos_simulados_ira": round(sim_cred, 2),
         "novo_total_creditos_ira": round(total_cred_sim, 2),
         "creditos_integralizados_simulados": round(
-            base["creditos_integralizados"] + sim_integralizados, 2
+            sum(integralizados_sim.values()) + extra_int_sem_cod, 2
         ),
         "itens": itens_detalhes,
         "meta_info": meta_info,
@@ -442,6 +473,25 @@ def parse_historico_json(raw: Any) -> list[dict[str, Any]]:
     return [normalizar_item_historico(it) for it in items]
 
 
+_CSV_HEADER_ALIASES: dict[str, str] = {
+    "código": "codigo",
+    "cod": "codigo",
+    "cod_disciplina": "codigo",
+    "código_disciplina": "codigo",
+    "disciplina": "codigo",
+    "créditos": "creditos",
+    "cred": "creditos",
+    "cr": "creditos",
+    "ch": "carga_horaria",
+    "período": "periodo",
+    "semestre": "periodo",
+    "média": "nota",
+    "media": "nota",
+    "situação": "status",
+    "situacao": "status",
+}
+
+
 def parse_historico_csv(raw_text: str) -> list[dict[str, Any]]:
     text = str(raw_text or "").lstrip("\ufeff").strip()
     if not text:
@@ -461,7 +511,11 @@ def parse_historico_csv(raw_text: str) -> list[dict[str, Any]]:
         }
         if not any(norm_row.values()):
             continue
-        items.append(normalizar_item_historico(norm_row))
+        mapped = dict(norm_row)
+        for alias, canon in _CSV_HEADER_ALIASES.items():
+            if alias in norm_row and mapped.get(canon) in (None, ""):
+                mapped[canon] = norm_row[alias]
+        items.append(normalizar_item_historico(mapped))
     return items
 
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import sqlite3
 import threading
 import urllib.parse
 from copy import deepcopy
@@ -53,6 +55,13 @@ VALID_ORDENACOES = (
 )
 VALID_MODOS_OPCIONAIS = ("nenhuma", "maximo", "exato", "faixa")
 ICS_BYDAY = {1: "MO", 2: "TU", 3: "WE", 4: "TH", 5: "FR", 6: "SA"}
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_CSP_HEADER = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "connect-src 'self'; font-src 'self' data:; object-src 'none'; "
+    "frame-ancestors 'none'; base-uri 'self'"
+)
 
 DEFAULT_CENARIO: dict[str, Any] = {
     "ano": None,
@@ -85,8 +94,64 @@ def _ics_escape(text: str) -> str:
         .replace(";", "\\;")
         .replace(",", "\\,")
         .replace("\r\n", "\\n")
+        .replace("\r", "\\n")
         .replace("\n", "\\n")
     )
+
+
+def _ics_uid_part(value: Any, default: str = "item") -> str:
+    clean = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(value or "").strip()).strip("-")
+    return clean or default
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Constante JSON não permitida: {token}")
+
+
+def _extract_hostname(netloc: str) -> str:
+    raw = str(netloc or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(f"//{raw}")
+    except ValueError:
+        return ""
+    return (parsed.hostname or "").strip().lower()
+
+
+def _allowed_hosts(bound_host: str) -> frozenset[str]:
+    h = bound_host.strip().lower().strip("[]")
+    if h in ("", "0.0.0.0", "::"):
+        return _LOOPBACK_HOSTS
+    return _LOOPBACK_HOSTS | {h}
+
+
+def _parse_int_strict(val: Any, *, field: str = "valor") -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"Campo '{field}' não pode ser booleano.")
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        raise ValueError(f"Campo '{field}' deve ser inteiro: {val!r}")
+    return int(val)
+
+
+def _parse_float_strict(val: Any, *, field: str = "valor") -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"Campo '{field}' não pode ser booleano.")
+    if isinstance(val, str):
+        val = val.strip().replace(",", ".")
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError(f"Campo '{field}' deve ser um número finito.")
+    return num
+
+
+def _validate_turmas_list(turmas: Any) -> list[dict[str, Any]]:
+    if not isinstance(turmas, list):
+        raise ValueError("Campo 'turmas' deve ser uma lista.")
+    for item in turmas:
+        if not isinstance(item, dict):
+            raise ValueError("Cada item em 'turmas' deve ser um objeto.")
+    return turmas
 
 
 def _safe_filename(name: str, default: str = "grade.ics") -> str:
@@ -154,8 +219,10 @@ def generate_ics(
             dt_prefix = event_date.strftime("%Y%m%d")
             dtstart = f"{dt_prefix}T{ini_m // 60:02d}{ini_m % 60:02d}00"
             dtend = f"{dt_prefix}T{fim_m // 60:02d}{fim_m % 60:02d}00"
-            uid_part = h.get("id_horario") or f"{dia_num}-{idx}"
-            uid = f"sigax-{t.get('id_turma', cod)}-{uid_part}@sigax-grade.local"
+            uid_raw = h.get("id_horario") or f"{dia_num}-{idx}"
+            tid_part = _ics_uid_part(t.get("id_turma", cod), "turma")
+            uid_part = _ics_uid_part(uid_raw, f"{dia_num}-{idx}")
+            uid = f"sigax-{tid_part}-{uid_part}@sigax-grade.local"
             loc = str(h.get("dependencia") or "").strip()
 
             lines.extend(
@@ -249,11 +316,15 @@ def comparar_favoritos(itens: list[dict[str, Any]]) -> dict[str, Any]:
 def _normalize_disciplinas_list(
     raw_list: Any, travadas_v1: dict[str, int] | None = None
 ) -> list[dict[str, Any]]:
+    if raw_list is None:
+        return []
+    if not isinstance(raw_list, list):
+        raise ValueError("Campo 'disciplinas' deve ser uma lista.")
     travadas = travadas_v1 or {}
     seen: set[str] = set()
     result: list[dict[str, Any]] = []
 
-    for item in raw_list or []:
+    for item in raw_list:
         if isinstance(item, dict):
             cod = str(item.get("codigo") or "").strip().upper()
             if not cod or cod in seen:
@@ -262,7 +333,11 @@ def _normalize_disciplinas_list(
             ativa = bool(item.get("ativa", True))
             obrigatoria = bool(item.get("obrigatoria", True))
             raw_tid = item.get("turma_id")
-            turma_id = int(raw_tid) if raw_tid not in (None, "") else None
+            turma_id = (
+                _parse_int_strict(raw_tid, field="turma_id")
+                if raw_tid not in (None, "")
+                else None
+            )
             travada = bool(item.get("travada", False))
             if cod in travadas:
                 if turma_id is None:
@@ -300,11 +375,25 @@ def _normalize_disciplinas_list(
 def _normalize_prefs_extras(pref_raw: dict[str, Any]) -> dict[str, Any]:
     """Normaliza as preferências de faixa/horas, tolerando JSON legado sem as chaves."""
     max_opc_raw = pref_raw.get("max_opcionais")
-    max_opc = int(max_opc_raw) if max_opc_raw not in (None, "") else None
+    max_opc = (
+        _parse_int_strict(max_opc_raw, field="max_opcionais")
+        if max_opc_raw not in (None, "")
+        else None
+    )
     horas_raw = pref_raw.get("max_horas_semana")
-    horas = float(horas_raw) if horas_raw not in (None, "") else None
+    horas = (
+        _parse_float_strict(horas_raw, field="max_horas_semana")
+        if horas_raw not in (None, "")
+        else None
+    )
+    min_opc_raw = pref_raw.get("min_opcionais")
+    min_opc = (
+        _parse_int_strict(min_opc_raw, field="min_opcionais")
+        if min_opc_raw not in (None, "")
+        else 0
+    )
     return {
-        "min_opcionais": max(0, int(pref_raw.get("min_opcionais") or 0)),
+        "min_opcionais": max(0, min_opc),
         "max_opcionais": max(0, max_opc) if max_opc is not None else None,
         "max_horas_semana": horas if horas is not None and horas > 0 else None,
     }
@@ -357,8 +446,16 @@ class StateStore:
 
     @classmethod
     def _normalize_cenario(cls, raw: dict[str, Any]) -> dict[str, Any]:
-        ano = int(raw["ano"]) if raw.get("ano") not in (None, "") else None
-        semestre = int(raw["semestre"]) if raw.get("semestre") not in (None, "") else None
+        ano = (
+            _parse_int_strict(raw["ano"], field="ano")
+            if raw.get("ano") not in (None, "")
+            else None
+        )
+        semestre = (
+            _parse_int_strict(raw["semestre"], field="semestre")
+            if raw.get("semestre") not in (None, "")
+            else None
+        )
         curso = str(raw.get("curso") or "").strip().upper()
 
         travadas_raw = raw.get("turmas_travadas") or {}
@@ -367,15 +464,18 @@ class StateStore:
             for k, v in travadas_raw.items():
                 cod = str(k).strip().upper()
                 if cod and v not in (None, ""):
-                    travadas_v1[cod] = int(v)
+                    travadas_v1[cod] = _parse_int_strict(v, field="turmas_travadas")
 
         disciplinas = _normalize_disciplinas_list(raw.get("disciplinas"), travadas_v1)
 
+        raw_bloqueios = raw.get("bloqueios")
+        if raw_bloqueios is not None and not isinstance(raw_bloqueios, list):
+            raise ValueError("Campo 'bloqueios' deve ser uma lista.")
         bloqueios: list[dict[str, Any]] = []
-        for b in raw.get("bloqueios") or []:
+        for b in raw_bloqueios or []:
             if not isinstance(b, dict):
                 continue
-            dia = int(b["dia_numerico"])
+            dia = _parse_int_strict(b["dia_numerico"], field="dia_numerico")
             if not (1 <= dia <= 6):
                 raise ValueError(f"dia_numerico fora do intervalo 1..6: {dia}")
             ini = str(b["hora_inicio"]).strip()
@@ -391,14 +491,24 @@ class StateStore:
                 }
             )
 
-        pref_raw = raw.get("preferencias") or {}
+        pref_raw = raw.get("preferencias")
+        if pref_raw is None:
+            pref_raw = {}
+        elif not isinstance(pref_raw, dict):
+            raise ValueError("Campo 'preferencias' deve ser um objeto.")
         ordenacao = str(pref_raw.get("ordenacao") or "menos_janelas")
         if ordenacao not in VALID_ORDENACOES:
             ordenacao = "menos_janelas"
         modo_opc = str(pref_raw.get("modo_opcionais") or "nenhuma")
         if modo_opc not in VALID_MODOS_OPCIONAIS:
             modo_opc = "nenhuma"
-        qtd_opc = max(0, int(pref_raw.get("qtd_opcionais") or 0))
+        qtd_opc_raw = pref_raw.get("qtd_opcionais")
+        qtd_opc = max(
+            0,
+            _parse_int_strict(qtd_opc_raw, field="qtd_opcionais")
+            if qtd_opc_raw not in (None, "")
+            else 0,
+        )
         extras = _normalize_prefs_extras(pref_raw)
 
         return {
@@ -449,7 +559,10 @@ def _parse_optional_int(val: str | None) -> int | None:
 def _parse_optional_float(val: str | None) -> float | None:
     if val is None or val.strip() == "":
         return None
-    return float(val.strip().replace(",", "."))
+    num = float(val.strip().replace(",", "."))
+    if not math.isfinite(num):
+        raise ValueError("Parâmetro numérico deve ser finito.")
+    return num
 
 
 def _parse_bool(val: str | None, default: bool = False) -> bool:
@@ -471,6 +584,7 @@ def create_server(
     store = StateStore(state_path)
     index_file = Path(web_dir) / "index.html"
     db_lock = db._lock
+    allowed_hosts = _allowed_hosts(host)
 
     if seed_prereqs:
         with db_lock:
@@ -479,6 +593,26 @@ def create_server(
     class GradeHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _validate_request_headers(self, *, check_origin: bool) -> bool:
+            host_hdr = self.headers.get("Host")
+            if host_hdr is not None and _extract_hostname(host_hdr) not in allowed_hosts:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cabeçalho Host não permitido."})
+                return False
+            if check_origin:
+                origin = self.headers.get("Origin")
+                if origin is not None:
+                    parsed_origin = urllib.parse.urlsplit(origin.strip())
+                    origin_host = (parsed_origin.hostname or "").strip().lower()
+                    if (
+                        parsed_origin.scheme not in ("http", "https")
+                        or origin_host not in allowed_hosts
+                    ):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN, {"error": "Origem da requisição não permitida."}
+                        )
+                        return False
+            return True
 
         def _send_bytes(
             self,
@@ -493,6 +627,9 @@ def create_server(
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", _CSP_HEADER)
             if no_store:
                 self.send_header("Cache-Control", "no-store")
             if download_filename:
@@ -527,7 +664,7 @@ def create_server(
                 text = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise ValueError("Payload não está em UTF-8 válido.") from exc
-            data = json.loads(text)
+            data = json.loads(text, parse_constant=_reject_json_constant)
             if not isinstance(data, dict):
                 raise ValueError("Payload JSON deve ser um objeto.")
             return data
@@ -644,6 +781,8 @@ def create_server(
             }
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._validate_request_headers(check_origin=False):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -775,10 +914,14 @@ def create_server(
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-            except Exception as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            except Exception:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Erro interno do servidor."}
+                )
 
         def do_PUT(self) -> None:  # noqa: N802
+            if not self._validate_request_headers(check_origin=True):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:
@@ -792,16 +935,19 @@ def create_server(
                     raw_id = path.removeprefix("/api/ira/itens/").strip("/")
                     item_id = int(raw_id)
                     body = self._read_json_body()
-                    updated = atualizar_item_historico_db(db, item_id, body)
+                    with db_lock:
+                        updated = atualizar_item_historico_db(db, item_id, body)
                     if not updated:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Registro não encontrado."})
                         return
-                    payload = self._ira_resumo_payload(
-                        _parse_optional_float(str(body["meta_creditos"]))
+                    meta_cred = (
+                        _parse_float_strict(body["meta_creditos"], field="meta_creditos")
                         if body.get("meta_creditos") not in (None, "")
                         else None
                     )
-                    self._send_json(HTTPStatus.OK, {"item": updated, **payload})
+                    self._send_json(
+                        HTTPStatus.OK, {"item": updated, **self._ira_resumo_payload(meta_cred)}
+                    )
                     return
 
                 if path.startswith("/api/obrigatorias/"):
@@ -809,7 +955,8 @@ def create_server(
                         path.removeprefix("/api/obrigatorias/").strip("/")
                     ).upper()
                     body = self._read_json_body()
-                    updated = atualizar_obrigatoria_db(db, codigo, body)
+                    with db_lock:
+                        updated = atualizar_obrigatoria_db(db, codigo, body)
                     if not updated:
                         self._send_json(
                             HTTPStatus.NOT_FOUND,
@@ -823,18 +970,28 @@ def create_server(
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
+            except sqlite3.IntegrityError:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"error": "Conflito: já existe registro com o mesmo código e período."},
+                )
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-            except Exception as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            except Exception:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Erro interno do servidor."}
+                )
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if not self._validate_request_headers(check_origin=True):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:
                 if path.startswith("/api/ira/itens/"):
                     item_id = int(path.removeprefix("/api/ira/itens/").strip("/"))
-                    deleted = deletar_item_historico_db(db, item_id)
+                    with db_lock:
+                        deleted = deletar_item_historico_db(db, item_id)
                     if not deleted:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Registro não encontrado."})
                         return
@@ -848,7 +1005,8 @@ def create_server(
                     codigo = urllib.parse.unquote(
                         path.removeprefix("/api/obrigatorias/").strip("/")
                     ).upper()
-                    deleted = deletar_obrigatoria_db(db, codigo)
+                    with db_lock:
+                        deleted = deletar_obrigatoria_db(db, codigo)
                     if not deleted:
                         self._send_json(
                             HTTPStatus.NOT_FOUND,
@@ -863,7 +1021,8 @@ def create_server(
 
                 if path.startswith("/api/favoritos/"):
                     fav_id = int(path.removeprefix("/api/favoritos/").strip("/"))
-                    deleted = db.delete_favorito(fav_id)
+                    with db_lock:
+                        deleted = db.delete_favorito(fav_id)
                     if not deleted:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Favorito não encontrado."})
                         return
@@ -873,10 +1032,14 @@ def create_server(
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-            except Exception as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            except Exception:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Erro interno do servidor."}
+                )
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._validate_request_headers(check_origin=True):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
@@ -887,8 +1050,10 @@ def create_server(
                     ref_date: date | None = None
                     if body.get("semana_inicio"):
                         ref_date = date.fromisoformat(str(body["semana_inicio"]).strip())
-                    turmas = body.get("turmas")
-                    if not isinstance(turmas, list):
+                    turmas_raw = body.get("turmas")
+                    if turmas_raw is not None:
+                        turmas = _validate_turmas_list(turmas_raw)
+                    else:
                         state = store.load()
                         cal_name = str(
                             body.get("cal_name") or f"sigax-grade ({state['cenario_ativo']})"
@@ -903,8 +1068,10 @@ def create_server(
                     body = self._read_json_body()
                     state = store.load()
                     ativo = state["cenarios"][state["cenario_ativo"]]
-                    turmas = body.get("turmas")
-                    if not isinstance(turmas, list):
+                    turmas_raw = body.get("turmas")
+                    if turmas_raw is not None:
+                        turmas = _validate_turmas_list(turmas_raw)
+                    else:
                         turmas = self._active_turmas_from_state(state)
                     bloqueios = (
                         body["bloqueios"]
@@ -928,9 +1095,10 @@ def create_server(
                 # ---- IRA ----
                 if path == "/api/ira/itens":
                     body = self._read_json_body()
-                    saved_item = salvar_item_historico_db(db, body)
+                    with db_lock:
+                        saved_item = salvar_item_historico_db(db, body)
                     meta_cred = (
-                        _parse_optional_float(str(body["meta_creditos"]))
+                        _parse_float_strict(body["meta_creditos"], field="meta_creditos")
                         if body.get("meta_creditos") not in (None, "")
                         else None
                     )
@@ -943,20 +1111,24 @@ def create_server(
                 if path == "/api/ira/simular":
                     body = self._read_json_body()
                     meta_cred = (
-                        float(body["meta_creditos"])
+                        _parse_float_strict(body["meta_creditos"], field="meta_creditos")
                         if body.get("meta_creditos") not in (None, "")
                         else DEFAULT_META_CREDITOS
                     )
                     meta_ira = (
-                        float(body["meta_ira"])
+                        _parse_float_strict(body["meta_ira"], field="meta_ira")
                         if body.get("meta_ira") not in (None, "")
                         else None
                     )
                     simulacoes = body.get("simulacoes")
-                    if not isinstance(simulacoes, list) and body.get("incluir_grade_atual"):
+                    if simulacoes is not None and not isinstance(simulacoes, list):
+                        raise ValueError("Campo 'simulacoes' deve ser uma lista.")
+                    if simulacoes is None and body.get("incluir_grade_atual"):
                         state = store.load()
                         turmas = self._active_turmas_from_state(state)
-                        nota_padrao = float(body.get("nota_padrao", 80.0))
+                        nota_padrao = _parse_float_strict(
+                            body.get("nota_padrao", 80.0), field="nota_padrao"
+                        )
                         simulacoes = []
                         for t in turmas:
                             analise_t = analisar_grade([t])
@@ -1004,7 +1176,8 @@ def create_server(
                             if txt.startswith(("{", "["))
                             else parse_historico_csv(txt)
                         )
-                    count = importar_historico_db(db, itens, modo=modo)
+                    with db_lock:
+                        count = importar_historico_db(db, itens, modo=modo)
                     self._send_json(
                         HTTPStatus.OK,
                         {"importados": count, **self._ira_resumo_payload()},
@@ -1014,7 +1187,8 @@ def create_server(
                 # ---- Obrigatórias & Pré-requisitos ----
                 if path == "/api/obrigatorias":
                     body = self._read_json_body()
-                    saved_ob = salvar_obrigatoria_db(db, body)
+                    with db_lock:
+                        saved_ob = salvar_obrigatoria_db(db, body)
                     self._send_json(
                         HTTPStatus.CREATED,
                         {"item": saved_ob, "grafo": self._build_grafo_payload()},
@@ -1034,7 +1208,8 @@ def create_server(
                     itens = importar_prereqs_auto(
                         conteudo, formato=formato, curso_padrao=curso_padrao
                     )
-                    count = importar_obrigatorias_db(db, itens, modo=modo)
+                    with db_lock:
+                        count = importar_obrigatorias_db(db, itens, modo=modo)
                     self._send_json(
                         HTTPStatus.OK,
                         {"importados": count, "grafo": self._build_grafo_payload()},
@@ -1049,10 +1224,11 @@ def create_server(
                     modo = str(body.get("modo") or default_modo).strip().lower()
                     if modo not in ("merge", "replace"):
                         raise ValueError("Modo inválido. Use 'merge' ou 'replace'.")
-                    if catalogo in ("ufjf_dcc", "ufjf-dcc", "dcc", "completo"):
-                        count = seed_catalogo_ufjf_dcc_db(db, modo=modo)
-                    else:
-                        count = seed_catalogo_inicial_db(db, force=force)
+                    with db_lock:
+                        if catalogo in ("ufjf_dcc", "ufjf-dcc", "dcc", "completo"):
+                            count = seed_catalogo_ufjf_dcc_db(db, modo=modo)
+                        else:
+                            count = seed_catalogo_inicial_db(db, force=force)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -1069,21 +1245,24 @@ def create_server(
                     state = store.load()
                     ativo_nome = state["cenario_ativo"]
                     ativo = state["cenarios"][ativo_nome]
-                    turmas = body.get("turmas")
-                    if not isinstance(turmas, list):
+                    turmas_raw = body.get("turmas")
+                    if turmas_raw is not None:
+                        turmas = _validate_turmas_list(turmas_raw)
+                    else:
                         turmas = self._active_turmas_from_state(state)
                     curso = str(body.get("curso") or ativo["curso"] or "").strip().upper()
                     analise = analisar_grade(turmas, codigo_curso=curso or None)
-                    saved_fav = db.save_favorito(
-                        nome=str(body.get("nome") or f"Grade {ativo_nome}"),
-                        cenario=str(body.get("cenario") or ativo_nome),
-                        ano=body.get("ano", ativo["ano"]),
-                        semestre=body.get("semestre", ativo["semestre"]),
-                        curso=curso,
-                        turmas=turmas,
-                        metricas=analise,
-                        nota=str(body.get("nota") or ""),
-                    )
+                    with db_lock:
+                        saved_fav = db.save_favorito(
+                            nome=str(body.get("nome") or f"Grade {ativo_nome}"),
+                            cenario=str(body.get("cenario") or ativo_nome),
+                            ano=body.get("ano", ativo["ano"]),
+                            semestre=body.get("semestre", ativo["semestre"]),
+                            curso=curso,
+                            turmas=turmas,
+                            metricas=analise,
+                            nota=str(body.get("nota") or ""),
+                        )
                     self._send_json(
                         HTTPStatus.CREATED,
                         {"favorito": {**saved_fav, "analise": analise}},
@@ -1095,7 +1274,7 @@ def create_server(
                     raw_ids = body.get("ids") or []
                     if not isinstance(raw_ids, list) or len(raw_ids) < 2:
                         raise ValueError("Selecione pelo menos 2 favoritos para comparar.")
-                    ids = [int(x) for x in raw_ids[:4]]
+                    ids = [_parse_int_strict(x, field="ids") for x in raw_ids[:4]]
                     with db_lock:
                         itens = [f for fid in ids if (f := db.get_favorito(fid)) is not None]
                     if len(itens) < 2:
@@ -1112,11 +1291,17 @@ def create_server(
                         state["cenario_ativo"]
                     ]
                     merged = {**base_cen, **body} if body else base_cen
-                    pref = {**base_cen["preferencias"], **(body.get("preferencias") or {})}
+                    pref_body = body.get("preferencias")
+                    if pref_body is not None and not isinstance(pref_body, dict):
+                        raise ValueError("Campo 'preferencias' deve ser um objeto.")
+                    pref = {**base_cen["preferencias"], **(pref_body or {})}
 
+                    travadas_raw_body = body.get("turmas_travadas")
+                    if travadas_raw_body is not None and not isinstance(travadas_raw_body, dict):
+                        raise ValueError("Campo 'turmas_travadas' deve ser um objeto.")
                     travadas_body = {
-                        str(k).strip().upper(): int(v)
-                        for k, v in (body.get("turmas_travadas") or {}).items()
+                        str(k).strip().upper(): _parse_int_strict(v, field="turmas_travadas")
+                        for k, v in (travadas_raw_body or {}).items()
                         if str(k).strip() and v not in (None, "")
                     }
                     disc_items = _normalize_disciplinas_list(
@@ -1133,15 +1318,18 @@ def create_server(
                     turmas_travadas.update(travadas_body)
 
                     ano = (
-                        _parse_optional_int(str(merged["ano"]))
-                        if merged.get("ano") is not None
+                        _parse_int_strict(merged["ano"], field="ano")
+                        if merged.get("ano") not in (None, "")
                         else None
                     )
                     semestre = (
-                        _parse_optional_int(str(merged["semestre"]))
-                        if merged.get("semestre") is not None
+                        _parse_int_strict(merged["semestre"], field="semestre")
+                        if merged.get("semestre") not in (None, "")
                         else None
                     )
+                    raw_bloqueios = merged.get("bloqueios")
+                    if raw_bloqueios is not None and not isinstance(raw_bloqueios, list):
+                        raise ValueError("Campo 'bloqueios' deve ser uma lista.")
 
                     with db_lock:
                         disciplinas = db.get_disciplinas_por_codigos(
@@ -1154,18 +1342,32 @@ def create_server(
                         d["obrigatoria"] = bool(info.get("obrigatoria", True))
 
                     extras = _normalize_prefs_extras(pref)
-                    max_ret = max(1, min(1000, int(body.get("max_retornadas", 200))))
+                    max_ret = max(
+                        1,
+                        min(
+                            1000,
+                            _parse_int_strict(
+                                body.get("max_retornadas", 200), field="max_retornadas"
+                            ),
+                        ),
+                    )
+                    qtd_opc_raw = pref.get("qtd_opcionais")
+                    qtd_opc = (
+                        _parse_int_strict(qtd_opc_raw, field="qtd_opcionais")
+                        if qtd_opc_raw not in (None, "")
+                        else 0
+                    )
 
                     result = solve_grades(
                         disciplinas,
                         turmas_travadas=turmas_travadas,
-                        bloqueios=merged.get("bloqueios") or [],
+                        bloqueios=raw_bloqueios or [],
                         codigo_curso=merged.get("curso") or None,
                         exigir_vaga_curso=bool(pref.get("exigir_vaga_curso", False)),
                         apenas_abertas=bool(pref.get("apenas_abertas", True)),
                         ordenacao=str(pref.get("ordenacao") or "menos_janelas"),
                         modo_opcionais=str(pref.get("modo_opcionais") or "nenhuma"),
-                        qtd_opcionais=int(pref.get("qtd_opcionais") or 0),
+                        qtd_opcionais=qtd_opc,
                         min_opcionais=extras["min_opcionais"],
                         max_opcionais=extras["max_opcionais"],
                         max_horas_semana=extras["max_horas_semana"],
@@ -1177,7 +1379,9 @@ def create_server(
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Rota não encontrada: {path}"})
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-            except Exception as exc:
-                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            except Exception:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Erro interno do servidor."}
+                )
 
     return ThreadingHTTPServer((host, port), GradeHandler)
